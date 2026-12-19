@@ -1,0 +1,28 @@
+PASS: syntax check with motors enabled (HTTP UI assets stubbed)
+PASS: syntax check with motors disabled
+32 planner cases passed
+PASS: non-wired service cannot replace the boot singleton
+MotorService: motor 1 registered with backend 0
+MotorService: motor 2 registered with backend 1
+MotorService: motor 3 registered with backend 0
+PASS: factory, root roles, mixed backend registration
+state document: configuration locked at MotorDrivers.H.stepPin, skipped
+PASS: active-motion locks: control, live/stored document, disable, rename, delete, retype, replace; live speed allowed
+PASS: rotary move and dirty hook
+PASS: idle rename preserves physical reference and registration
+PASS: idle rebase preserves physical angle and motion completion
+PASS: three independent axes, ownership and normal tracking
+PASS: crazy movements in both directions and automatic return
+PASS: 12 simulated hours in normal mode, 289 dirty notifications
+PASS: stop prevents automatic restart
+PASS: kinematic driver reference follows rename
+MotorService: motor 4 registered with backend 0
+MotorService: motor 5 registered with backend 1
+MotorService: motor 6 registered with backend 0
+PASS: service disable/re-enable releases and restores hardware handles
+MotorService: motor 7 registered with backend 0
+MotorService: motor 8 registered with backend 1
+PASS: linear soft limits and inward movement
+PASS: MasterSlave coordinated forward/reverse with opposite directions
+PASS: abort invalidates both axis references
+PASS: scheduler shutdown releases every backend handle

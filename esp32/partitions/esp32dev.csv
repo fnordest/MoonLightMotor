@@ -14,10 +14,9 @@
 #   0x3B0000-0x3EFFFF littlefs   ( 256 KB)  -> config, scripts, presets
 #   0x3F0000-0x3FFFFF coredump   (  64 KB)
 #
-# Name,   Type, SubType, Offset,   Size,     Flags
-nvs,      data, nvs,     0x9000,   0x5000,
-otadata,  data, ota,     0xe000,   0x2000,
-app0,     app,  ota_0,   0x10000,  0x1D0000,
-app1,     app,  ota_1,   0x1E0000, 0x1D0000,
-littlefs, data, littlefs,0x3B0000, 0x40000,
-coredump, data, coredump,0x3F0000, 0x10000,
+# ESP-IDF Partition Table
+# Name,   Type, SubType,  Offset,   Size,  Flags
+nvs,      data, nvs,      0x9000,   20K,
+factory,  app,  factory, 0x10000,  3712K,
+littlefs, data, littlefs, 0x3b0000, 256K,
+coredump, data, coredump, 0x3f0000, 64K,

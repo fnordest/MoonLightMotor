@@ -236,6 +236,12 @@ void mm_main(const std::atomic<bool>& keepRunning, uint16_t httpPort) {
     scheduler.addModule(layouts);
     scheduler.addModule(effectsContainer);
     scheduler.addModule(drivers);
+#if defined(MM_ENABLE_MOTORS) && MM_ENABLE_MOTORS
+    scheduler.addModule(top("MotorLayout"));
+    scheduler.addModule(top("MotorDrivers"));
+    scheduler.addModule(top("MotorEffects"));
+    scheduler.addModule(top("Kinematics"));
+#endif
     // Only where an IP stack exists, which is what makes a network-less build supported: @xref{why-registration-order-matters}.
     if constexpr (mm::platform::hasNetwork) scheduler.addModule(httpServer);
 

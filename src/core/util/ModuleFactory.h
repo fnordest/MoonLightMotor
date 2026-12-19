@@ -106,6 +106,13 @@ public:
             case ModuleRole::Layer:    return typeName;     // no suffix to strip
             // A service names itself by its subcategory, as the light roles do.
             case ModuleRole::Service:  suffix = "Service";  break;
+            case ModuleRole::MotorDriver: suffix = "MotorDriver"; break;
+            case ModuleRole::MotorLayout: suffix = "MotorLayout"; break;
+            case ModuleRole::MotorEffects: suffix = "Effect"; break;
+            case ModuleRole::KinematicsLayout: suffix = "Layout"; break;
+            case ModuleRole::MotorLayer:
+            case ModuleRole::KinematicsLayer:
+            case ModuleRole::Kinematics: return typeName;
             case ModuleRole::DeviceGroup: return typeName;   // "DeviceGroup" whole: "Group" alone would name the multicast groups the map draws
         }
         size_t typeLen = std::strlen(typeName);

@@ -35,6 +35,9 @@
 /// Layouts, effects and modifiers are registered alphabetically by display name, matching the picker and the docs so the three orders agree at a glance.
 ///
 #include "module_types.h"
+#if defined(MM_ENABLE_MOTORS) && MM_ENABLE_MOTORS
+#include "motor/MotorModuleTypes.h"
+#endif
 
 #include "core/module/Scheduler.h"
 #include "light/layers/Effects.h"
@@ -240,6 +243,9 @@
 
 
 void mm::registerModuleTypes() {
+#if defined(MM_ENABLE_MOTORS) && MM_ENABLE_MOTORS
+    mm::registerMotorModuleTypes();
+#endif
     // Containers first, the second argument being the module's spec page: @xref{what-registertype-captures}.
     mm::ModuleFactory::registerType<mm::Layouts>("Layouts", "light/supporting.md#layouts");
     mm::ModuleFactory::registerType<mm::Effects>("Effects", "light/supporting.md#effects");
@@ -463,6 +469,9 @@ constexpr BootModule kBootModules[] = {
     {"SystemModule", "I2cBusModule", nullptr, true},
     {"SystemModule", "PinsModule", nullptr, true},
     {"Services", "AudioService", nullptr, true},
+#if defined(MM_ENABLE_MOTORS) && MM_ENABLE_MOTORS
+    {"Services", "MotorService", "MotorService", true},
+#endif
     {"Services", "SdCardService", nullptr, mm::platform::hasSdCard},
     {"NetworkModule", "EthernetModule", nullptr, kEthernetCard},
     {"NetworkModule", "WiFiModule", nullptr, mm::platform::hasWiFi},

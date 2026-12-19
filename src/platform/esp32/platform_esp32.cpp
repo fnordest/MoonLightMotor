@@ -182,9 +182,14 @@ uint64_t uptimeUs() MM_NONBLOCKING { return static_cast<uint64_t>(esp_timer_get_
 
 // Executable memory for emitted code; null when exhausted, which a busy device hits, so the caller degrades. The request rounds up to a word, since the final store and the cache sync both round up.
 void* allocExec(size_t bytes) {
+#ifdef MALLOC_CAP_EXEC
     if (bytes == 0) return nullptr;
     size_t padded = (bytes + 3) & ~size_t(3);
     return heap_caps_malloc(padded, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+#else
+    (void)bytes;
+    return nullptr;
+#endif
 }
 
 void freeExec(void* ptr, size_t /*bytes*/) {

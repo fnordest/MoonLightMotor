@@ -34,8 +34,10 @@ namespace {
 
 // The group divider, restated rather than included because its header is private; kept identical to the sibling's so both produce the same waveform.
 constexpr uint32_t kClockPreScale = 2;
-// The LCD_CAM group the clock calls name: the chips carry one.
+// The group-index clock API used by the other LCD_CAM targets.
+#if !CONFIG_IDF_TARGET_ESP32S3
 constexpr int kLcdGroup = 0;
+#endif
 // The bus index; both chips have exactly one.
 constexpr int kBusId = 0;
 
@@ -71,9 +73,14 @@ bool initPeripheral(Core& c, const PeripheralConfig& cfg) {
 
     PERIPH_RCC_ATOMIC() {
         lcd_ll_enable_clock(dev, true);
+        // Keep the group divider integer-only to avoid clock jitter.
+#if CONFIG_IDF_TARGET_ESP32S3
+        lcd_ll_select_clk_src(dev, LCD_CLK_SRC_DEFAULT);
+        lcd_ll_set_group_clock_coeff(dev, static_cast<int>(kClockPreScale), 0, 0);
+#else
         lcd_ll_select_clk_src(kLcdGroup, LCD_CLK_SRC_DEFAULT);
-        // Integer division only (0/0 for the fractional part): a fractional group divider adds clock jitter, which on a self-clocked stream is bit error.
         lcd_ll_set_group_clock_coeff(kLcdGroup, static_cast<int>(kClockPreScale), 0, 0);
+#endif
     }
 
     lcd_ll_reset(dev);
@@ -132,11 +139,16 @@ void configureGpio(Core& c, const PinMap& pins) {
 }
 
 bool dmaAlignment(const Core& c, size_t& intAlign, size_t& extAlign) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    // Use the two-output alignment API for the ESP-IDF SDK used by this target.
+    return gdma_get_alignment_constraints(c.dma, &intAlign, &extAlign) == ESP_OK;
+#else
     gdma_channel_alignment_info_t info = {};
     if (gdma_get_channel_alignment_constraints(c.dma, &info) != ESP_OK) return false;
     intAlign = info.int_mem_alignment;
     extAlign = info.ext_enc_mem_alignment;   // the encrypted-PSRAM worst case ESP-IDF names as the safe default
     return true;
+#endif
 }
 
 bool openChannel(Core& c, const ChannelConfig& cfg) {

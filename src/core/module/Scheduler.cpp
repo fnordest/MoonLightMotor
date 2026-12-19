@@ -368,7 +368,9 @@ Scheduler::SetControlResult Scheduler::setControl(const char* moduleName,
 
     // Module-level "enabled" pseudo-control, toggles the flag, then a full rebuild so the disabled subtree stops/starts ticking.
     if (std::strcmp(controlName, "enabled") == 0) {
-        target->setEnabled(mm::json::parseBool(valueJson, "value"));
+        const bool enabled = mm::json::parseBool(valueJson, "value");
+        if (enabled != target->enabledSetting() && !target->subtreeMutationAllowed()) return SetControlResult::ReadOnly;
+        target->setEnabled(enabled);
         if (!liveWrite_) {   // a service flipping a look is driving it, as for any other control
             target->markDirty();
         }
@@ -382,6 +384,8 @@ Scheduler::SetControlResult Scheduler::setControl(const char* moduleName,
     for (uint8_t i = 0; i < ctrls.count(); i++) {
         auto& c = ctrls[i];
         if (std::strcmp(c.name, controlName) != 0) continue;
+
+        if (!target->mutationAllowed(controlName)) return SetControlResult::ReadOnly;
 
         // Per-type parse, validate and apply live in Control.cpp; a non-Ok result leaves the storage untouched.
         switch (applyControlValue(c, valueJson, "value")) {

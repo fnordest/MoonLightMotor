@@ -16,7 +16,7 @@
 namespace mm {
 
 /// A module's role, which identifies its type without RTTI and drives the UI's rendering.
-enum class ModuleRole : uint8_t { Generic, Effect, Modifier, Driver, Layout, Layer, Service, DeviceGroup };
+enum class ModuleRole : uint8_t { Generic, Effect, Modifier, Driver, Layout, Layer, Service, DeviceGroup, MotorDriver, MotorLayout, MotorLayer, MotorEffects, KinematicsLayer, Kinematics, KinematicsLayout };
 
 /// Which axes a module works in, so the layer can extrude lower-dimensional output across the rest.
 enum class Dim : uint8_t {
@@ -35,6 +35,13 @@ inline const char* roleName(ModuleRole role) {
         case ModuleRole::Layer:      return "layer";
         case ModuleRole::Service:    return "service";
         case ModuleRole::DeviceGroup: return "devicegroup";
+        case ModuleRole::MotorDriver: return "motordriver";
+        case ModuleRole::MotorLayout: return "motorlayout";
+        case ModuleRole::MotorLayer: return "motorlayer";
+        case ModuleRole::MotorEffects: return "motoreffects";
+        case ModuleRole::KinematicsLayer: return "kinematicslayer";
+        case ModuleRole::Kinematics: return "kinematics";
+        case ModuleRole::KinematicsLayout: return "kinematicslayout";
         default:                     return "generic";
     }
 }
@@ -106,6 +113,26 @@ public:
 
     /// React cheaply to one control changing, which runs on every change.
     virtual void onControlChanged(const char* /*controlName*/) {}
+
+    /// A container may refuse a runtime mutation of itself or a descendant. Null means structure.
+    virtual bool allowsMutation(const MoonModule& /*target*/, const char* /*control*/) const { return true; }
+
+    bool mutationAllowed(const char* control) const {
+        for (auto* m = this; m; m = m->parent())
+            if (!m->allowsMutation(*this, control)) return false;
+        return true;
+    }
+
+    /// Removing or disabling a subtree must respect every descendant's guard.
+    bool subtreeMutationAllowed() const {
+        if (!mutationAllowed(nullptr)) return false;
+        for (uint8_t i = 0; i < childCount(); ++i)
+            if (!child(i)->subtreeMutationAllowed()) return false;
+        return true;
+    }
+
+    /// Motor ownership is exclusive across the motor domain.
+    virtual bool claimsMotorDriver(const char* /*driverName*/) const { return false; }
 
     /// Whether this control's change reshapes dimensions, and so triggers the build sweep.
     virtual bool affectsPrepare(const char* /*controlName*/) const { return false; }

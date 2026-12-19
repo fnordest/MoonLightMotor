@@ -1942,6 +1942,10 @@ void HttpServerModule::handleMoveModule(platform::TcpConnection& conn, const cha
         sendResponse(conn, 400, "application/json", "{\"error\":\"to out of range\"}");
         return;
     }
+    if (!parent->subtreeMutationAllowed()) {
+        sendResponse(conn, 409, "application/json", "{\"error\":\"configuration locked\"}");
+        return;
+    }
     if (!parent->moveChildTo(mod, static_cast<uint8_t>(to))) {
         // Already at position N or another no-op: not an error, but reported so the UI avoids a refetch storm on rapid drags.
         sendResponse(conn, 200, "application/json", "{\"ok\":true,\"noop\":true}");

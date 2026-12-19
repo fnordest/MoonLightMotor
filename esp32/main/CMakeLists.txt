@@ -1,6 +1,7 @@
 # Core's and the light domain's sources, the lists every build reads.
 include(${CMAKE_CURRENT_LIST_DIR}/../../src/core/sources.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/../../src/light/sources.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/../../src/motor/sources.cmake)
 
 idf_component_register(
     SRCS
@@ -11,6 +12,7 @@ idf_component_register(
         "../../src/module_types.cpp"
         ${MM_CORE_SOURCES}
         ${MM_LIGHT_SOURCES}
+        ${MM_MOTOR_SOURCES}
         "../../src/platform/esp32/platform_esp32.cpp"
         "../../src/platform/esp32/platform_esp32_heap.cpp"
         "../../src/platform/esp32/moonlive_emit_xtensa.cpp"
@@ -48,6 +50,10 @@ idf_component_register(
         "../../src"
         "../../src/platform/esp32"
 )
+
+if(IDF_TARGET STREQUAL "esp32s3")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE MM_ENABLE_MOTORS=1)
+endif()
 # Note: no explicit REQUIRES — the component relies on IDF's default common
 # requirements, which already transitively expose driver/, esp_timer, nvs_flash,
 # esp_https_ota, esp_driver_rmt, etc. Adding an explicit REQUIRES switches the

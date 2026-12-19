@@ -203,8 +203,12 @@ size_t maxInternalAllocBlock() {
 }
 
 size_t maxExecAllocBlock() {
+#ifdef MALLOC_CAP_EXEC
     // The pool allocExec draws from: IRAM on a classic ESP32, tens of KB and invisible in freeInternalHeap. A script that did not fit reported "codegen failed" with 80 KB of DRAM free.
     return heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+#else
+    return 0;
+#endif
 }
 
 size_t totalHeap() {

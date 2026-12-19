@@ -188,8 +188,16 @@ struct Applier {
     // What would fail at creation, found before anything changes: a type this build lacks, a role the parent refuses, a name the tree cannot hold.
     bool validate(MoonModule* m, const JsonNode* obj) {
         if (!validateRename(m, obj)) return false;
+        if (m && replacesChildren(obj) && !m->subtreeMutationAllowed()) return fail("configuration locked");
         for (const JsonNode* member = first(obj); member; member = next(member)) {
             if (reserved(member->key)) continue;
+            if (m && !isChildMember(member)) {
+                if (std::strcmp(member->key, "enabled") == 0) {
+                    if ((member->intValue != 0) != m->enabledSetting() && !m->subtreeMutationAllowed()) {
+                        push(member->key); return fail("configuration locked");
+                    }
+                } else if (!m->mutationAllowed(member->key)) { push(member->key); return fail("configuration locked"); }
+            }
             if (member->type == JsonType::Object && !validateMember(m, member)) return false;
             if (member->type == JsonType::Null && !validateRemoval(m, member)) return false;
         }
@@ -199,6 +207,7 @@ struct Applier {
     // A `null` that names a module the user cannot remove fails here rather than halfway through the prune.
     bool validateRemoval(MoonModule* m, const JsonNode* member) {
         MoonModule* child = m ? childNamed(m, member->key) : nullptr;
+        if (child && !child->subtreeMutationAllowed()) { push(member->key); return fail("configuration locked"); }
         if (!child || child->userEditable()) return true;
         push(member->key);
         return fail("this module cannot be removed");
@@ -229,6 +238,8 @@ struct Applier {
         ModuleRole role;
         if (!registeredRole(type, role)) return fail("unknown type");
         if (parent && !parent->acceptsRole(role)) return fail("a module of this role cannot go here");
+        if (parent && !parent->mutationAllowed(nullptr)) return fail("configuration locked");
+        if (existing && !existing->subtreeMutationAllowed()) return fail("configuration locked");
         if (existing) return existing->userEditable() || fail("this module cannot be replaced");
         return validateNewName(member);
     }
@@ -257,6 +268,7 @@ struct Applier {
         if (!m) return fail("$name renames a module that exists");   // a module the document creates takes its key as its name
         if (const char* why = renameRefusal(m, to)) return fail(why);
         if (std::strcmp(to->str, m->name()) == 0) return true;
+        if (!m->subtreeMutationAllowed()) return fail("configuration locked");
         if (live()) return fail("a live document drives the device and a rename configures it: send the rename without live=1");
         if (typedElsewhere(nullptr, to->str) || renamedTwice(to)) return fail("that name is used twice in the document");
         MoonModule* holder = s.firstByName(to->str);
@@ -318,6 +330,7 @@ struct Applier {
     }
 
     MoonModule* create(MoonModule* parent, const char* name, const char* type) {
+        if (!boot() && !parent->mutationAllowed(nullptr)) { fail("configuration locked"); return nullptr; }
         if (!nameFits(name)) { fail(kNameRule); return nullptr; }
         // Names are unique across the tree, so a clash is refused, except for a stored file, which must come back: it takes a free name.
         char freeName[MoonModule::kNameLen];
@@ -338,6 +351,7 @@ struct Applier {
     }
 
     MoonModule* replace(MoonModule* parent, MoonModule* old, const char* type) {
+        if (!boot() && !old->subtreeMutationAllowed()) { fail("configuration locked"); return nullptr; }
         if (!old->userEditable()) { fail("this module cannot be replaced"); return nullptr; }
         MoonModule* fresh = ModuleFactory::create(type);
         if (!fresh) { fail("unknown type"); return nullptr; }
@@ -355,6 +369,7 @@ struct Applier {
     }
 
     bool remove(MoonModule* parent, MoonModule* m) {
+        if (!boot() && !m->subtreeMutationAllowed()) return fail("configuration locked");
         if (!m->userEditable()) return fail("this module cannot be removed");
         parent->removeChild(m);
         m->release();
@@ -422,7 +437,7 @@ struct Applier {
         storeValues(m, obj, true, changed);
         for (const JsonNode* member = first(obj); member; member = next(member))
             if (!reserved(member->key) && isChildMember(member) && !applyMember(m, member)) return false;
-        if (replacesChildren(obj)) reorder(m, obj);
+        if (replacesChildren(obj) && !reorder(m, obj) && !(stored() && skip())) return false;
         return renameChildren(m, obj);
     }
 
@@ -449,6 +464,7 @@ struct Applier {
         if (!c) return storeUnknown(m, member->key, sink.data(), final);
         // A stored file sets only what the device itself saves: a live input an older build wrote stays as the device starts it.
         if (!isPersistable(*c)) return true;
+        if (!boot() && !m->mutationAllowed(member->key)) return !final || fail("configuration locked");
         bool now = false;
         if (!storeControl(*c, sink.data(), now)) return !final || fail("value refused");   // reported once, in the final pass
         changed = now || changed;
@@ -466,6 +482,7 @@ struct Applier {
     bool storeEnabled(MoonModule* m, const JsonNode* member, bool final) {
         const bool on = member->intValue != 0;
         if (!final || on == m->enabledSetting()) return true;
+        if (!boot() && !m->subtreeMutationAllowed()) return fail("configuration locked");
         m->setEnabled(on);
         if (!boot()) { m->markDirty(); structural = true; r.changes++; }
         return true;
@@ -528,7 +545,7 @@ struct Applier {
         if (stored()) return applyStored(m, obj);
         for (const JsonNode* member = first(obj); member; member = next(member))
             if (!reserved(member->key) && !applyMember(m, member)) return false;
-        if (replacesChildren(obj)) reorder(m, obj);
+        if (replacesChildren(obj) && !reorder(m, obj) && !(stored() && skip())) return false;
         return renameChildren(m, obj);
     }
 
@@ -580,6 +597,7 @@ struct Applier {
         if (!to) return true;
         if (const char* why = renameRefusal(m, to)) return fail(why);
         if (std::strcmp(to->str, m->name()) == 0) return true;
+        if (!boot() && !m->subtreeMutationAllowed()) return fail("configuration locked");
         if (s.firstByName(to->str)) return fail("that name is used elsewhere in the tree");
         char from[MoonModule::kNameLen];
         std::snprintf(from, sizeof(from), "%s", m->name());
@@ -591,10 +609,11 @@ struct Applier {
     }
 
     // Unlisted children (those main.cpp wires) keep their places and listed ones fill theirs in document order, each moved only when out of place.
-    void reorder(MoonModule* m, const JsonNode* obj) {
+    bool reorder(MoonModule* m, const JsonNode* obj) {
+        if (!boot() && !m->subtreeMutationAllowed()) return fail("configuration locked");
         const uint8_t count = m->childCount();
         auto** order = static_cast<MoonModule**>(platform::alloc(count * sizeof(MoonModule*)));
-        if (!order) return;
+        if (!order) return true;
         for (uint8_t i = 0; i < count; i++) order[i] = m->child(i);
         const JsonNode* member = first(obj);
         for (uint8_t i = 0; i < count; i++) {
@@ -604,6 +623,7 @@ struct Applier {
         for (uint8_t i = 0; i < count; i++)
             if (m->child(i) != order[i] && m->moveChildTo(order[i], i)) finishStructure(m);   // an order is state, saved and counted like any change
         platform::free(order);
+        return true;
     }
 
     bool listsModule(const JsonNode* obj, const MoonModule* c) const {
@@ -890,7 +910,7 @@ void applyDeferredControls(Scheduler& scheduler) {
             MoonModule* m = scheduler.firstByName(d.module);
             const ControlDescriptor* c = m ? controlNamed(*m, d.key) : nullptr;
             bool changed = false;
-            ok = c && storeClamped(*c, d.valueJson, changed);
+            ok = c && (d.source == StateSource::Boot || m->mutationAllowed(d.key)) && storeClamped(*c, d.valueJson, changed);
             if (ok && changed) scheduler.reactToControlChange(m, d.key);
         } else {
             // A live document's write stays unsaved after the rebuild as it would have before it.
