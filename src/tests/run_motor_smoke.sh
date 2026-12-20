@@ -24,5 +24,5 @@ printf 'PASS: syntax check with motors enabled (HTTP UI assets stubbed)\n'
 printf 'PASS: syntax check with motors disabled\n'
 "$cxx" "${flags[@]}" -Icore/services tests/motor_planner_smoke.cpp core/services/MotionPlanner.cpp -o "$build/planner"
 "$build/planner"
-"$cxx" "${flags[@]}" tests/motor_integration_smoke.cpp core/services/{MotorService,MotionPlanner}.cpp core/module/{Control,MoonModule,ModuleResource,Scheduler,StateDocument}.cpp core/util/{JsonSink,JsonUtil,parse}.cpp -o "$build/integration"
+"$cxx" "${flags[@]}" tests/motor_integration_smoke.cpp core/services/{MotorService,MotionPlanner}.cpp core/module/{Control,MoonModule,ModuleResource,Scheduler,StateDocument}.cpp core/util/{JsonSink,JsonUtil,parse}.cpp core/moonlive/{MoonLive,MoonLiveCompiler,MoonLiveSpill}.cpp platform/host/{moonlive_asm_x86_64,moonlive_emit_x86_64,moonlive_asm_arm64,moonlive_emit_arm64}.cpp -o "$build/integration"
 "$build/integration"
