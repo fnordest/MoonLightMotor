@@ -103,8 +103,9 @@ namespace mm {
         uint32_t periodTicks = 0;
         uint32_t totalSteps = 0;
 
-        // +1 means DIR high; -1 means DIR low.
+        // Logical motion direction; the electrical DIR level is selected separately.
         int32_t directionSign = 1;
+        bool invertDirection = false;
 
         int64_t directionReadyAtUs = 0;
 
@@ -685,6 +686,7 @@ bool Esp32RmtMotorBackend::init( const MotorConfig& config, void*& outHandle) {
     state->dirGpio =
         static_cast<gpio_num_t>(config.dirPin);
 
+    state->invertDirection = config.invertDirection;
     state->acceleration = config.acceleration;
     state->deceleration = config.deceleration;
     state->brakeAcceleration = config.brakeAcceleration;
@@ -711,7 +713,7 @@ bool Esp32RmtMotorBackend::init( const MotorConfig& config, void*& outHandle) {
         return false;
     }
 
-    if (gpio_set_level(state->dirGpio, 0) != ESP_OK) {
+    if (gpio_set_level(state->dirGpio, motorDirectionLevel(-1, state->invertDirection)) != ESP_OK) {
 
         cleanup(state);
 
@@ -879,7 +881,7 @@ bool Esp32RmtMotorBackend::beginMotion(void* handle, int8_t dir, uint32_t steps,
 
     if (gpio_set_level(
             state->dirGpio,
-            state->directionSign > 0 ? 1 : 0) != ESP_OK)
+            motorDirectionLevel(state->directionSign, state->invertDirection)) != ESP_OK)
     {
         return false;
     }

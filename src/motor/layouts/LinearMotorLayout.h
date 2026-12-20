@@ -33,6 +33,7 @@ public:
         controls_.addPin("maxEndSwitchPin", maxEndSwitchPin_);
 
         controls_.addSelect("endSwitchPolarity", endSwitchPolarity_, polarityOptions_, 2);
+        controls_.addSelect("endSwitchPull", endSwitchPull_, motorSwitchPullOptions, 4);
 
         controls_.addReadOnly("position", positionText_);
 
@@ -44,10 +45,7 @@ public:
     }
 
     void prepare() override {
-        valid_ = travelDistanceMm_ > 0 &&
-                 softLimitMm_ > 0 &&
-                 static_cast<uint32_t>(softLimitMm_) * 2 <= travelDistanceMm_ &&
-                 mmPerTurn_ > 0;
+        valid_ = geometryValid();
     }
 
     bool affectsPrepare(const char* name) const override {
@@ -61,11 +59,12 @@ public:
             std::strcmp(name, "minEndSwitchPin") == 0 ||
             std::strcmp(name, "maxEndSwitchPin") == 0 ||
             std::strcmp(name, "endSwitchPolarity") == 0 ||
+            std::strcmp(name, "endSwitchPull") == 0 ||
             MotorLayoutBase::affectsPrepare(name);
     }
 
     bool valid() const override {
-        return valid_;
+        return valid_ && geometryValid();
     }
 
     double unitsPerTurn() const override { return mmPerTurn_; }
@@ -73,6 +72,20 @@ public:
     double maxPosition() const override { return maxPositionMm(); }
     bool allowsReference(double position) const override {
         return std::isfinite(position) && std::abs(position) <= travelDistanceMm_ / 2.0;
+    }
+
+    MotorSwitchConfig switchConfig() const override {
+        return {minEndSwitchPin_, maxEndSwitchPin_, -1, endSwitchPolarity_ != 0, endSwitchPull_};
+    }
+    double defaultHomePosition(int8_t direction) const override { return direction * travelDistanceMm_ / 2.0; }
+    double defaultHomeSearch() const override { return travelDistanceMm_; }
+    void publishSwitches(const MotorSwitchState& state) override {
+        const char* lo = motorSwitchText(minEndSwitchPin_, state.valid, state.minimum);
+        const char* hi = motorSwitchText(maxEndSwitchPin_, state.valid, state.maximum);
+        if (std::strcmp(minEndSwitchText_, lo) == 0 && std::strcmp(maxEndSwitchText_, hi) == 0) return;
+        std::snprintf(minEndSwitchText_, sizeof(minEndSwitchText_), "%s", lo);
+        std::snprintf(maxEndSwitchText_, sizeof(maxEndSwitchText_), "%s", hi);
+        notifyValuesChanged();
     }
 
     uint16_t travelDistanceMm() const {
@@ -145,6 +158,11 @@ public:
 
 private:
 
+    bool geometryValid() const {
+        return travelDistanceMm_ > 0 && softLimitMm_ > 0 &&
+            static_cast<uint32_t>(softLimitMm_) * 2 <= travelDistanceMm_ && mmPerTurn_ > 0;
+    }
+
     int16_t travelDistanceMm_ = 100;
     int16_t softLimitMm_ = 50;
     int16_t mmPerTurn_ = 8;
@@ -153,7 +171,7 @@ private:
     int8_t minEndSwitchPin_ = -1;
     int8_t maxEndSwitchPin_ = -1;
 
-    uint8_t endSwitchPolarity_ = 0;
+    uint8_t endSwitchPolarity_ = 0, endSwitchPull_ = 0;
 
     inline static const char* const polarityOptions_[] = {
         "Active low",

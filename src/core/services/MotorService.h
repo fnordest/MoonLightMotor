@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "core/module/MoonModule.h"
+#include "motor/util/MotorSwitches.h"
 
 
 namespace mm {    
@@ -35,7 +36,14 @@ namespace mm {
         uint32_t brakeAcceleration = 1000;
 
         MotorBackendType backendType = MotorBackendType::Rmt;
+        bool invertDirection = false;
+        MotorSwitchConfig switches{};
     };
+
+    // Electrical DIR polarity only; service coordinates and pulse feedback remain logical.
+    constexpr uint32_t motorDirectionLevel(int direction, bool inverted) {
+        return (direction > 0) != inverted ? 1u : 0u;
+    }
 
     /// Optional per-move limits in steps/s and steps/s²; zero keeps the registered default.
     struct MotionProfile {
@@ -70,6 +78,7 @@ namespace mm {
         int32_t targetPosition = 0;
 
         int32_t finalPosition = 0;
+        MotorSwitch switchHit = MotorSwitch::None;
     };    
 
     struct MotorStatus {
@@ -160,6 +169,10 @@ bool run(
     uint32_t speed,
     MotionId* outMotionId = nullptr);
 
+        bool getSwitches(MotorId id, MotorSwitchState& state) const;
+        bool beginHoming(MotorId id);
+        void endHoming(MotorId id);
+        bool homeMove(MotorId id, int32_t target, uint32_t speed, MotorSwitch stopAt, MotionId& motionId);
         bool stop(MotorId id);
         bool abort(MotorId id);
         bool anyMotionActive() const;
@@ -201,6 +214,9 @@ protected:
             MotorConfig config{};
             MotorStatus status{};
 
+            int8_t direction = 0;
+            bool homing = false;
+            MotorSwitch homeSwitch = MotorSwitch::None;
             MotorBackend* backend = nullptr;
             void* backendHandle = nullptr;
         };
@@ -227,6 +243,10 @@ void finishMotion(
     MotorRecord& motor,
     MotionCompletion reason);        
 
+        static bool readSwitches(const MotorConfig& config, MotorSwitchState& state);
+        static MotorSwitch blockingSwitch(const MotorSwitchState& state, int8_t direction);
+        bool moveToImpl(MotorRecord& motor, int32_t target, uint32_t speed, MotionId* outMotionId,
+                        const MotionProfile* profile, MotorSwitch homeSwitch);
         MotorRecord* findMotor(MotorId id);
 
         const MotorRecord* findMotor(MotorId id) const;

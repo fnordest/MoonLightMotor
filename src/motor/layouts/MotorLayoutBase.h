@@ -2,6 +2,7 @@
 
 #include "core/module/MoonModule.h"
 #include "platform/platform_clock.h"
+#include "motor/util/MotorSwitches.h"
 
 #include <cerrno>
 #include <cmath>
@@ -75,7 +76,12 @@ public:
     virtual double maxPosition() const = 0;
     virtual bool allowsReference(double position) const = 0;
     virtual bool rotary() const { return false; }
+    virtual bool directionInverted() const { return false; }
     virtual bool continuousRotation() const { return false; }
+    virtual MotorSwitchConfig switchConfig() const { return {}; }
+    virtual void publishSwitches(const MotorSwitchState&) {}
+    virtual double defaultHomePosition(int8_t direction) const { return direction < 0 ? minPosition() : maxPosition(); }
+    virtual double defaultHomeSearch() const { return maxPosition() - minPosition(); }
 
     double position() const { return positionMm_; }
 

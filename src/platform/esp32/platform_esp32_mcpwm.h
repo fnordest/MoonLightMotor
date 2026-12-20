@@ -24,7 +24,7 @@ public:
     McpwmStepEngine& operator=(
         const McpwmStepEngine&) = delete;
 
-    bool attach(int8_t stepPin, int8_t dirPin);
+    bool attach(int8_t stepPin, int8_t dirPin, bool invertDirection = false);
     void detach();
 
     bool run(int8_t direction, uint32_t speed);
@@ -55,6 +55,7 @@ private:
 
     gpio_num_t stepPin_ = GPIO_NUM_NC;
     gpio_num_t dirPin_ = GPIO_NUM_NC;
+    bool invertDirection_ = false;
 
     mcpwm_timer_handle_t timer_ = nullptr;
     mcpwm_oper_handle_t operator_ = nullptr;

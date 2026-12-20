@@ -16,13 +16,16 @@ uint64_t nowUs = 1000000;
 std::string scriptText;
 bool executableMemory = true;
 unsigned allocations = 0, dirtyCalls = 0, moves = 0, posMoves = 0, negMoves = 0;
-struct SimMotor { int64_t left = 0; bool active = false; bool continuous = false; int dir = 1; uint32_t speed = 0; };
+uint32_t lastDirLevel = 0;
+int32_t lastCommandSteps = 0;
+struct SimMotor { bool inverted = false; int64_t left = 0; bool active = false; bool continuous = false; int dir = 1; uint32_t speed = 0; };
 class SimBackend final : public mm::MotorBackend {
 public:
-    bool init(const mm::MotorConfig&, void*& h) override { h = new SimMotor; ++allocations; return true; }
+    bool init(const mm::MotorConfig& config, void*& h) override { h = new SimMotor; static_cast<SimMotor*>(h)->inverted = config.invertDirection; ++allocations; return true; }
     bool move(void* h, int32_t steps, uint32_t speed) override {
         auto& m = *static_cast<SimMotor*>(h); if (m.active) return false;
         m.left = steps; m.dir = steps < 0 ? -1 : 1; m.speed = speed; m.active = true; m.continuous = false;
+        lastCommandSteps = steps; lastDirLevel = mm::motorDirectionLevel(m.dir, m.inverted);
         ++moves; if (steps > 0) ++posMoves; else ++negMoves; return true;
     }
     bool moveProfile(void* h, int32_t n, uint32_t s, const mm::MotionProfile&) override { return move(h,n,s); }
@@ -31,7 +34,7 @@ public:
         m.dir = d; m.speed = speed; m.active = m.continuous = true; return true;
     }
     bool stop(void* h) override { auto& m = *static_cast<SimMotor*>(h); m.continuous = false; m.left = 0; return true; }
-    bool abort(void* h) override { *static_cast<SimMotor*>(h) = {}; return true; }
+    bool abort(void* h) override { auto& m = *static_cast<SimMotor*>(h); const bool inverted = m.inverted; m = {}; m.inverted = inverted; return true; }
     bool poll(void* h, int32_t& steps, bool& busy) override {
         auto& m = *static_cast<SimMotor*>(h); steps = 0;
         if (m.active) {
@@ -81,6 +84,13 @@ bool TcpConnection::write(const uint8_t*, size_t) { std::abort(); }
 }
 namespace mm {
 MotorBackend* motorBackend(MotorBackendType type) { static SimBackend rmt, mcpwm; return type == MotorBackendType::Rmt ? &rmt : &mcpwm; }
+static bool switchConfigured[64]{}, switchLevel[64]{};
+bool motorSwitchInit(int8_t pin, bool up, bool down) {
+    if (pin < 0 || pin >= 64 || switchConfigured[pin]) return false;
+    switchConfigured[pin] = true; switchLevel[pin] = up && !down; return true;
+}
+void motorSwitchRelease(int8_t pin) { assert(switchConfigured[pin]); switchConfigured[pin] = false; }
+bool motorSwitchRead(int8_t pin, bool& high) { if (!switchConfigured[pin]) return false; high = switchLevel[pin]; return true; }
 uint32_t motorRandom() { static uint32_t x = 0x12345678; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; }
 }
 using namespace mm;
@@ -108,6 +118,8 @@ int main() {
     for(const char* n:{"H","M","D"}) ok(s,n,"setReference","{\"value\":true}");
     assert(h->referenced()&&m->referenced()&&d->referenced());
     auto r=h->moveAbsoluteDeg(720,100); assert(r.started); step(s,2); assert(service->anyMotionActive());
+    assert(s.setControl("Hour","gearRatio",R"({"value":"2.5"})")==R::ReadOnly);
+    assert(s.setControl("Hour","invertDirection",R"({"value":true})")==R::ReadOnly);
     assert(s.setControl("H","stepPin","{\"value\":7}")==R::ReadOnly);
     assert(s.setControl("H","stepPin","{\"value\":7}",true)==R::ReadOnly);
     assert(s.setControl("MotorService","enabled","{\"value\":false}")==R::ReadOnly);
@@ -122,6 +134,45 @@ int main() {
     pass("active-motion locks: control, live/stored document, disable, rename, delete, retype, replace; live speed allowed");
     waitIdle(s,service); step(s,2); assert(std::abs(h->rotaryMotorLayout()->position()-720)<0.2);
     assert(dirtyCalls>0); pass("rotary move and dirty hook");
+    // Check fractional ratios, pending prepare protection, reference invalidation,
+    // logical coordinates, electrical DIR polarity and legacy calibration on both backends.
+    static_assert(motorDirectionLevel(1,false)==1 && motorDirectionLevel(-1,false)==0);
+    static_assert(motorDirectionLevel(1,true)==0 && motorDirectionLevel(-1,true)==1);
+    for (auto* driver : {h,m}) {
+        auto* rotary=driver->rotaryMotorLayout();
+        const char* layoutName=rotary->name();
+        const double original=driver->stepsPerUnit();
+        assert(std::abs(original-3200.0/360.0)<1e-9 && !rotary->directionInverted());
+        ok(s,layoutName,"gearRatio",R"({"value":"2.5"})");
+        assert(!driver->ready()); // cannot move or reference using the old configuration
+        step(s,2); assert(driver->ready() && !driver->referenced());
+        assert(std::abs(driver->stepsPerUnit()-original*2.5)<1e-9);
+        assert(std::abs(rotary->unitsPerTurn()-144.0)<1e-9);
+        assert(std::strcmp(text(rotary,"effectiveDegreesPerTurn"),"144")==0);
+        ok(s,driver->name(),"setReference",R"({"value":true})");
+        assert(driver->moveAbsoluteDeg(90,20).started && lastCommandSteps==2000 && lastDirLevel==1);
+        waitIdle(s,service); step(s,2); assert(std::abs(rotary->position()-90)<1e-6);
+        ok(s,layoutName,"invertDirection",R"({"value":true})");
+        assert(!driver->ready()); step(s,2); assert(driver->ready() && !driver->referenced());
+        ok(s,driver->name(),"setReference",R"({"value":true})");
+        assert(driver->moveAbsoluteDeg(90,20).started && lastCommandSteps==2000 && lastDirLevel==0);
+        waitIdle(s,service); step(s,2); assert(std::abs(rotary->position()-90)<1e-6);
+        assert(driver->moveAbsoluteDeg(-90,20).started && lastCommandSteps==-4000 && lastDirLevel==1);
+        waitIdle(s,service); step(s,2); assert(std::abs(rotary->position()+90)<1e-6);
+        for (const char* invalid : {R"({"value":"0"})", R"({"value":"-1"})", R"({"value":"nan"})", R"({"value":"inf"})", R"({"value":"1x"})"}) {
+            ok(s,layoutName,"gearRatio",invalid); step(s,2); assert(!rotary->valid() && !driver->ready() && !driver->referenced());
+        }
+        ok(s,layoutName,"gearRatio",R"({"value":"1"})");
+        ok(s,layoutName,"invertDirection",R"({"value":false})");
+        step(s,2); assert(driver->ready() && !driver->referenced() && std::abs(driver->stepsPerUnit()-original)<1e-9);
+        ok(s,layoutName,"degreesPerTurn",R"({"value":"180"})"); step(s,2);
+        assert(std::abs(driver->stepsPerUnit()-original*2)<1e-9);
+        ok(s,layoutName,"degreesPerTurn",R"({"value":"360"})"); step(s,2);
+        ok(s,driver->name(),"setReference",R"({"value":true})");
+        s.requestPrepareTree(); step(s,2); assert(driver->referenced());
+    }
+    assert(allocations==3);
+    pass("rotary fractional gear ratio, legacy calibration, inversion for both simulated backends, invalid ratio, re-reference and no-op prepare");
     doc(s,R"({"MotorLayout":{"Hour":{"$name":"HourAxis"}},"MotorDrivers":{"H":{"$name":"H2"}}})"); step(s,2);
     assert(h->ready() && h->referenced() && std::strcmp(h->layoutName(),"HourAxis")==0 && allocations==3);
     pass("idle rename preserves physical reference and registration");
@@ -244,5 +295,78 @@ int main() {
     ok(s,"MS","jogForward","{\"value\":true}"); step(s,1); assert(service->anyMotionActive());
     ok(s,"MS","abort","{\"value\":true}"); step(s,5); assert(!service->anyMotionActive() && !x->referenced() && !y->referenced());
     pass("abort invalidates both axis references");
-    s.release(); assert(allocations==0); MoonModule::setDirtyHook(nullptr); pass("scheduler shutdown releases every backend handle");
+    // Configure two independent linear limit inputs, and a continuous rotary index.
+    doc(s,R"({"Kinematics":{"Pair":null,"ClockLayer":null}})"); step(s,5);
+    doc(s,R"({"MotorLayout":{"X":{"minEndSwitchPin":11,"maxEndSwitchPin":12},"Y":{"minEndSwitchPin":13,"maxEndSwitchPin":14,"endSwitchPolarity":1},"Dial":{"indexSwitchPin":15}}})"); step(s,5);
+    assert(x->ready() && y->ready() && d->ready());
+    assert(switchConfigured[11] && switchConfigured[12] && switchConfigured[13] && switchConfigured[14] && switchConfigured[15]);
+    assert(switchLevel[11] && !switchLevel[13]);
+    auto trigger = [](int pin, bool active, bool high=false) { assert(switchConfigured[pin]); switchLevel[pin] = active == high; };
+    auto ref = [&](MotorDriverBase* drive) { ok(s,drive->name(),"setReference",R"({"value":true})"); assert(drive->referenced()); };
+    auto phase = [&](MotorDriverBase* drive, const char* expected) {
+        for (unsigned j=0;j<10000 && std::strcmp(text(drive,"referenceResult"),expected);++j) step(s);
+        if (std::strcmp(text(drive,"referenceResult"),expected)) std::fprintf(stderr,"phase %s expected %s got %s\n",drive->name(),expected,text(drive,"referenceResult"));
+        assert(!std::strcmp(text(drive,"referenceResult"),expected));
+    };
+    auto home = [&](MotorDriverBase* drive) { ok(s,drive->name(),"home",R"({"value":true})"); };
+    ref(x); trigger(11,true); step(s,2);
+    assert(!std::strcmp(text(x->linearMotorLayout(),"minEndSwitch"),"Active"));
+    assert(!x->moveAbsoluteMm(-10,5)); assert(!x->moveDelta(-1,200,100)); assert(!x->run(-1,100));
+    assert(x->moveAbsoluteMm(10,5).started); waitIdle(s,service); step(s,2);
+    trigger(11,false); assert(x->moveAbsoluteMm(-10,5).started); step(s,2); trigger(11,true); step(s,2);
+    assert(x->stationary() && !x->referenced()); MotorStatus limitStatus{}; assert(x->getMotorStatus(limitStatus));
+    assert(limitStatus.lastCompletion.reason==MotionCompletion::Aborted && limitStatus.lastCompletion.switchHit==MotorSwitch::Minimum);
+    assert(!x->moveDelta(-1,100,100)); assert(x->moveDelta(1,100,100)); waitIdle(s,service); step(s,2);
+    pass("raw limit input blocks finite and continuous travel toward switch, allows retreat, aborts and invalidates reference");
+    trigger(12,true); assert(!x->ready()); assert(!x->moveDelta(1,100,100)); trigger(12,false);
+    // Already active: back off first, then approach slowly. Configuration stays locked during debounce.
+    home(x); assert(service->anyMotionActive() && !x->stationary() && !x->ready());
+    assert(s.setControl("X","minEndSwitchPin",R"({"value":16})")==R::ReadOnly);
+    phase(x,"Homing: backoff"); trigger(11,false); phase(x,"Homing: approach"); step(s,2); trigger(11,true);
+    phase(x,"Homing complete"); assert(x->referenced() && x->stationary() && !service->anyMotionActive());
+    assert(std::abs(x->linearMotorLayout()->position()+50)<1e-9); step(s,3); assert(x->referenced());
+    pass("negative homing from asserted switch: backoff, stable release, slow approach and reference");
+    // Active-high maximum switch and ordinary search on second backend.
+    ok(s,"YDrive","homeDirection",R"({"value":1})"); home(y); phase(y,"Homing: search"); step(s,2); trigger(14,true,true);
+    phase(y,"Homing: backoff"); trigger(14,false,true); phase(y,"Homing: approach"); step(s,2); trigger(14,true,true);
+    phase(y,"Homing complete"); assert(y->referenced() && std::abs(y->linearMotorLayout()->position()-50)<1e-9);
+    pass("positive active-high search and homing on simulated MCPWM backend");
+    // Missing/stuck switches and user cancellation never produce a reference.
+    trigger(11,false); ok(s,"XDrive","homeSearchDistance",R"({"value":"4"})"); home(x); phase(x,"Home switch not reached"); assert(!x->referenced());
+    trigger(11,true); home(x); phase(x,"Homing: backoff"); phase(x,"Home switch not stable"); assert(!x->referenced());
+    trigger(11,false); home(x); phase(x,"Homing: search"); ok(s,"XDrive","stop",R"({"value":true})"); waitIdle(s,service); step(s,3);
+    assert(!x->referenced() && !std::strcmp(text(x,"referenceResult"),"Homing stopped"));
+    home(x); phase(x,"Homing: search"); ok(s,"XDrive","abort",R"({"value":true})"); step(s,3);
+    assert(!x->referenced() && !service->anyMotionActive());
+    pass("bounded missing-switch search, stuck switch, stop and abort leave position unknown");
+    // Continuous index is not an end limit during normal motion.
+    ref(d); trigger(15,true); assert(d->moveAbsoluteDeg(90,20).started); waitIdle(s,service); step(s,2); assert(d->referenced());
+    trigger(15,false); home(d); phase(d,"Homing: search"); step(s,2); trigger(15,true); phase(d,"Homing: backoff");
+    trigger(15,false); phase(d,"Homing: approach"); step(s,2); trigger(15,true); phase(d,"Homing complete");
+    assert(d->referenced() && std::abs(d->rotaryMotorLayout()->position())<1e-9); step(s,2); assert(d->referenced());
+    pass("continuous rotary index ignores ordinary movement and references only in homing");
+    // Cross-motor pin conflict and resource cleanup.
+    ok(s,"Y","minEndSwitchPin",R"({"value":11})"); step(s,3); assert(!y->ready() && switchConfigured[11] && !switchConfigured[13]);
+    ok(s,"Y","minEndSwitchPin",R"({"value":13})"); step(s,3); assert(y->ready());
+    pass("motor GPIO conflict rejected and recovered");
+    // Pending GPIO/calibration changes cannot begin homing on the old service configuration.
+    ok(s,"XDrive","microsteps",R"({"value":"8"})"); home(x);
+    assert(!service->anyMotionActive() && !std::strcmp(text(x,"referenceResult"),"Prepare pending"));
+    step(s,3); ok(s,"XDrive","microsteps",R"({"value":"16"})"); step(s,3);
+    pass("homing rejects pending calibration changes");
+    // A real physical-limit event reaches the existing coordinated-motion fault path.
+    trigger(11,false); trigger(12,false); trigger(13,false,true); trigger(14,false,true);
+    ref(x); ref(y);
+    doc(s,R"({"Kinematics":{"Pair":{"type":"KinLayer","layoutName":"Coupling","masterDriverName":"XDrive","slaveDriverName":"YDrive","MS":{"type":"MasterSlave"}}}})"); step(s,5);
+    home(x); assert(!service->anyMotionActive() && !std::strcmp(text(x,"referenceResult"),"Unassign driver before homing"));
+    ok(s,"MS","jogForward",R"({"value":true})"); step(s,2); assert(service->anyMotionActive()); trigger(12,true); step(s,5);
+    assert(!service->anyMotionActive() && !x->referenced() && !y->referenced());
+    pass("claimed-axis homing refused and limit hit aborts coordinated peer");
+    // Restricted rotary uses end switches, not its stored index assignment.
+    ok(s,"Dial","continuousRotation",R"({"value":false})"); step(s,3);
+    ok(s,"Dial","minEndSwitchPin",R"({"value":16})"); step(s,3);
+    assert(!switchConfigured[15] && switchConfigured[16]); ref(d); trigger(16,true);
+    assert(!d->moveAbsoluteDeg(-10,20) && d->moveAbsoluteDeg(10,20).started); waitIdle(s,service); step(s,2);
+    pass("restricted rotary selects end switches instead of continuous index");
+    s.release(); assert(allocations==0); for (bool configured:switchConfigured) assert(!configured); MoonModule::setDirtyHook(nullptr); pass("scheduler shutdown releases every backend handle");
 }

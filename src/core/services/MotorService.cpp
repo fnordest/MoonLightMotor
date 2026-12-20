@@ -5,14 +5,29 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <initializer_list>
 
 namespace mm {
     
 namespace {
-
-
-
-
+void releaseSwitches(const MotorSwitchConfig& config) {
+    for (int8_t pin : {config.minPin, config.maxPin, config.indexPin}) if (pin >= 0) motorSwitchRelease(pin);
+}
+bool initSwitches(const MotorSwitchConfig& config) {
+    const bool up = config.pull == 1 || (config.pull == 0 && !config.activeHigh);
+    const bool down = config.pull == 2 || (config.pull == 0 && config.activeHigh);
+    int8_t configured[3] = {-1, -1, -1};
+    unsigned n = 0;
+    for (int8_t pin : {config.minPin, config.maxPin, config.indexPin}) {
+        if (pin < 0) continue;
+        if (!motorSwitchInit(pin, up, down)) {
+            for (unsigned i = 0; i < n; ++i) motorSwitchRelease(configured[i]);
+            return false;
+        }
+        configured[n++] = pin;
+    }
+    return true;
+}
 } // namespace
 
 void MotorService::setup() {
@@ -134,17 +149,18 @@ bool MotorService::registerMotor( const MotorConfig& config, MotorId& outId) {
         return false;
     }
 
-    // Check GPIO conflicts across all backends.
-    for (const auto& motor : motors_) {
-
-        if (!motor.registered) continue;
-
-        if (motor.config.stepPin == config.stepPin ||
-            motor.config.stepPin == config.dirPin ||
-            motor.config.dirPin == config.stepPin ||
-            motor.config.dirPin == config.dirPin) {
-
-            return false;
+    // Each motor exclusively owns its STEP, DIR and configured switch GPIOs.
+    const int8_t pins[] = {config.stepPin, config.dirPin, config.switches.minPin, config.switches.maxPin, config.switches.indexPin};
+    if (config.switches.pull > 3) return false;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (pins[i] < -1) return false;
+        if (pins[i] < 0) continue;
+        for (unsigned j = 0; j < i; ++j) if (pins[i] == pins[j]) return false;
+        for (const auto& motor : motors_) {
+            if (!motor.registered) continue;
+            const auto& c = motor.config;
+            for (int8_t pin : {c.stepPin, c.dirPin, c.switches.minPin, c.switches.maxPin, c.switches.indexPin})
+                if (pins[i] == pin) return false;
         }
     }
 
@@ -174,11 +190,13 @@ bool MotorService::registerMotor( const MotorConfig& config, MotorId& outId) {
     }
 
     if (!handle) return false;
+    if (!initSwitches(config.switches)) { backend->deinit(handle); return false; }
 
     const MotorId id = allocateId();
 
     if (id == InvalidMotorId) {
 
+        releaseSwitches(config.switches);
         backend->deinit(handle);
         return false;
     }
@@ -216,6 +234,7 @@ void MotorService::unregisterMotor(MotorId id) {
         motor->backend->deinit(motor->backendHandle);
     }
 
+    releaseSwitches(motor->config.switches);
     *motor = MotorRecord{};
 }
 
@@ -226,7 +245,7 @@ bool MotorService::setSpeed(MotorId id, uint32_t speed) {
     if (!motor ||
         !motor->backend ||
         !motor->backendHandle ||
-        motor->status.state != MotorState::Moving)
+        motor->status.state != MotorState::Moving || motor->homing)
     {
         return false;
     }
@@ -277,6 +296,7 @@ void MotorService::finishMotion(
 
     if (status.activeMotionId != InvalidMotionId) {
 
+        status.lastCompletion.switchHit = MotorSwitch::None;
         status.lastCompletion.id =
             status.activeMotionId;
 
@@ -301,6 +321,8 @@ void MotorService::finishMotion(
     status.speed = 0;
 
     status.mode = MotionMode::None;
+    motor.direction = 0;
+    motor.homeSwitch = MotorSwitch::None;
 
     status.state =
         reason == MotionCompletion::Fault
@@ -308,69 +330,77 @@ void MotorService::finishMotion(
             : MotorState::Idle;
 }
 
-bool MotorService::moveTo(
-    MotorId id,
-    int32_t targetPosition,
-    uint32_t speed,
-    MotionId* outMotionId, const MotionProfile* profile)
-{
-    if (outMotionId) {
-        *outMotionId = InvalidMotionId;
-    }
-
-    auto* motor = findMotor(id);
-
-    if (!motor ||
-        !motor->backend ||
-        !motor->backendHandle ||
-        motor->status.state != MotorState::Idle)
-    {
-        return false;
-    }
-
-    if (speed == 0 ||
-        speed > motor->config.maxSpeed)
-    {
-        return false;
-    }
-
-    const int64_t delta64 =
-        static_cast<int64_t>(targetPosition) -
-        motor->status.position;
-
-    if (delta64 == 0) {
-
-        motor->status.targetPosition =
-            targetPosition;
-
+bool MotorService::readSwitches(const MotorConfig& config, MotorSwitchState& state) {
+    state = {};
+    auto read = [&](int8_t pin, bool& active) {
+        if (pin < 0) return true;
+        bool high = false;
+        if (!motorSwitchRead(pin, high)) return false;
+        active = high == config.switches.activeHigh;
         return true;
-    }
+    };
+    state.valid = read(config.switches.minPin, state.minimum) && read(config.switches.maxPin, state.maximum) &&
+        read(config.switches.indexPin, state.index);
+    return state.valid;
+}
 
-    if (delta64 < std::numeric_limits<int32_t>::min() ||
-        delta64 > std::numeric_limits<int32_t>::max())
-    {
-        return false;
-    }
+MotorSwitch MotorService::blockingSwitch(const MotorSwitchState& state, int8_t direction) {
+    if (!state.valid || (state.minimum && state.maximum)) return MotorSwitch::InputFault;
+    if (direction < 0 && state.minimum) return MotorSwitch::Minimum;
+    if (direction > 0 && state.maximum) return MotorSwitch::Maximum;
+    return MotorSwitch::None;
+}
 
-    const int32_t delta =
-        static_cast<int32_t>(delta64);
+bool MotorService::getSwitches(MotorId id, MotorSwitchState& state) const {
+    state = {};
+    const auto* motor = findMotor(id);
+    return motor && readSwitches(motor->config, state);
+}
 
-    if (profile && (profile->startSpeed > speed || profile->acceleration > motor->config.acceleration ||
-        profile->deceleration > motor->config.deceleration || profile->brakeAcceleration > motor->config.brakeAcceleration)) return false;
-    const bool accepted = profile ? motor->backend->moveProfile(motor->backendHandle, delta, speed, *profile) :
-        motor->backend->move(motor->backendHandle, delta, speed);
-    if (!accepted)
-    {
-        return false;
-    }
+bool MotorService::beginHoming(MotorId id) {
+    auto* motor = findMotor(id);
+    if (!motor || motor->homing || motor->status.state != MotorState::Idle) return false;
+    motor->homing = true;
+    return true;
+}
 
-    beginMotion(
-        *motor,
-        MotionMode::Finite,
-        targetPosition,
-        speed,
-        outMotionId);
+void MotorService::endHoming(MotorId id) {
+    auto* motor = findMotor(id);
+    if (motor) { motor->homing = false; motor->homeSwitch = MotorSwitch::None; }
+}
 
+bool MotorService::homeMove(MotorId id, int32_t target, uint32_t speed, MotorSwitch stopAt, MotionId& motionId) {
+    motionId = InvalidMotionId;
+    auto* motor = findMotor(id);
+    if (!motor || !motor->homing || (stopAt != MotorSwitch::None && motor->config.switches.pin(stopAt) < 0)) return false;
+    return moveToImpl(*motor, target, speed, &motionId, nullptr, stopAt) && motionId != InvalidMotionId;
+}
+
+bool MotorService::moveTo(MotorId id, int32_t target, uint32_t speed, MotionId* outMotionId, const MotionProfile* profile) {
+    if (outMotionId) *outMotionId = InvalidMotionId;
+    auto* motor = findMotor(id);
+    return motor && !motor->homing && moveToImpl(*motor, target, speed, outMotionId, profile, MotorSwitch::None);
+}
+
+bool MotorService::moveToImpl(MotorRecord& motor, int32_t target, uint32_t speed, MotionId* outMotionId,
+                              const MotionProfile* profile, MotorSwitch homeSwitch) {
+    if (!motor.backend || !motor.backendHandle || motor.status.state != MotorState::Idle ||
+        !speed || speed > motor.config.maxSpeed) return false;
+    const int64_t delta = int64_t(target) - motor.status.position;
+    if (!delta) { motor.status.targetPosition = target; return true; }
+    if (delta < INT32_MIN || delta > INT32_MAX) return false;
+    const int8_t direction = delta < 0 ? -1 : 1;
+    MotorSwitchState switches{};
+    if (!readSwitches(motor.config, switches) || blockingSwitch(switches, direction) != MotorSwitch::None ||
+        (homeSwitch != MotorSwitch::None && switches.active(homeSwitch))) return false;
+    if (profile && (profile->startSpeed > speed || profile->acceleration > motor.config.acceleration ||
+        profile->deceleration > motor.config.deceleration || profile->brakeAcceleration > motor.config.brakeAcceleration)) return false;
+    const bool accepted = profile ? motor.backend->moveProfile(motor.backendHandle, static_cast<int32_t>(delta), speed, *profile) :
+        motor.backend->move(motor.backendHandle, static_cast<int32_t>(delta), speed);
+    if (!accepted) return false;
+    motor.direction = direction;
+    motor.homeSwitch = homeSwitch;
+    beginMotion(motor, MotionMode::Finite, target, speed, outMotionId);
     return true;
 }
 
@@ -389,7 +419,7 @@ bool MotorService::run(
     if (!motor ||
         !motor->backend ||
         !motor->backendHandle ||
-        motor->status.state != MotorState::Idle)
+        motor->status.state != MotorState::Idle || motor->homing)
     {
         return false;
     }
@@ -403,6 +433,9 @@ bool MotorService::run(
         return false;
     }
 
+    MotorSwitchState switches{};
+    if (!readSwitches(motor->config, switches) || blockingSwitch(switches, dir) != MotorSwitch::None) return false;
+
     if (!motor->backend->run(
             motor->backendHandle,
             dir,
@@ -411,6 +444,7 @@ bool MotorService::run(
         return false;
     }
 
+    motor->direction = dir;
     beginMotion(
         *motor,
         MotionMode::Continuous,
@@ -454,7 +488,7 @@ bool MotorService::stop(MotorId id) {
 
 bool MotorService::anyMotionActive() const {
     for (const auto& motor : motors_) {
-        if (motor.registered && motor.status.state != MotorState::Idle) return true;
+        if (motor.registered && (motor.status.state != MotorState::Idle || motor.homing)) return true;
     }
     return false;
 }
@@ -481,6 +515,20 @@ void MotorService::tick() MM_NONBLOCKING {
         if (status.state == MotorState::Idle ||
             status.state == MotorState::Error)
         {
+            continue;
+        }
+
+        // Raw limit assertion stops pulses immediately on the next service tick.
+        // Do not wait for a debounce interval while approaching a physical stop.
+        MotorSwitchState switches{};
+        readSwitches(motor.config, switches);
+        MotorSwitch hit = blockingSwitch(switches, motor.direction);
+        if (hit == MotorSwitch::None && motor.homeSwitch != MotorSwitch::None && switches.active(motor.homeSwitch))
+            hit = motor.homeSwitch;
+        if (hit != MotorSwitch::None) {
+            const bool stopped = motor.backend && motor.backendHandle && motor.backend->abort(motor.backendHandle);
+            finishMotion(motor, stopped ? MotionCompletion::Aborted : MotionCompletion::Fault);
+            status.lastCompletion.switchHit = hit;
             continue;
         }
 

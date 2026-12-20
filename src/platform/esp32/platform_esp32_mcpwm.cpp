@@ -234,7 +234,7 @@ bool McpwmStepEngine::readSteps(uint32_t& steps) const {
     return true;
 }
 
-bool McpwmStepEngine::attach(int8_t stepPin, int8_t dirPin){
+bool McpwmStepEngine::attach(int8_t stepPin, int8_t dirPin, bool invertDirection) {
     if (timer_ || operator_ || generator_)
         return false;
 
@@ -245,6 +245,7 @@ bool McpwmStepEngine::attach(int8_t stepPin, int8_t dirPin){
 
     stepPin_ = static_cast<gpio_num_t>(stepPin);
     dirPin_ = static_cast<gpio_num_t>(dirPin);
+    invertDirection_ = invertDirection;
 
     gpio_config_t config{};
     config.pin_bit_mask =
@@ -259,7 +260,7 @@ bool McpwmStepEngine::attach(int8_t stepPin, int8_t dirPin){
         return false;
 
     if (gpio_set_level(stepPin_, 0) != ESP_OK ||
-        gpio_set_level(dirPin_, 0) != ESP_OK)
+        gpio_set_level(dirPin_, motorDirectionLevel(-1, invertDirection_)) != ESP_OK)
         return false;
 
     constexpr int GroupCount = 2; // ESP32-S3
@@ -316,7 +317,7 @@ bool McpwmStepEngine::run(int8_t direction, uint32_t speed) {
         return false;
 
     if (gpio_set_level(
-            dirPin_, direction > 0 ? 1 : 0) != ESP_OK)
+            dirPin_, motorDirectionLevel(direction, invertDirection_)) != ESP_OK)
         return false;
 
     if (pcnt_unit_clear_count(counter_) != ESP_OK)
@@ -618,7 +619,7 @@ bool Esp32McpwmMotorBackend::init(const MotorConfig& config, void*& outHandle) {
         return false;
 
     if (!handle->engine.attach(
-            config.stepPin, config.dirPin))
+            config.stepPin, config.dirPin, config.invertDirection))
     {
         delete handle;
         return false;

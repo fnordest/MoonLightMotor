@@ -155,6 +155,8 @@ public:
 
         config.stepPin = stepPin;
         config.dirPin = dirPin;
+        config.invertDirection = motorLayout()->directionInverted();
+        config.switches = motorLayout()->switchConfig();
         config.maxSpeed = maxSpeedSteps_;
         config.acceleration = accelerationSteps_;
         config.deceleration = accelerationSteps_;
@@ -164,6 +166,7 @@ public:
         MotorStatus status{};
         if (service_ == service && getMotorStatus(status) &&
             old.backendType == config.backendType && old.stepPin == config.stepPin && old.dirPin == config.dirPin &&
+            old.invertDirection == config.invertDirection && old.switches == config.switches &&
             old.maxSpeed == config.maxSpeed && old.acceleration == config.acceleration &&
             old.deceleration == config.deceleration && old.brakeAcceleration == config.brakeAcceleration &&
             registeredStepsPerMm_ == stepsPerMm_ && std::strcmp(registeredLayoutName_, layoutName_) == 0) {
@@ -171,7 +174,13 @@ public:
             return;
         }
 
+        auto* layout = motorLayout();
+        const bool changedCalibration = layout && layout->rotary() && layout == registeredLayout() &&
+            (registeredStepsPerMm_ != stepsPerMm_ || old.invertDirection != config.invertDirection);
+        const bool changedSwitches = layout && layout == registeredLayout() && !(old.switches == config.switches);
         release();
+        if (changedSwitches) layout->invalidatePosition();
+        if (changedCalibration) layout->invalidatePosition();
         service_ = service;
         if (!service_->registerMotor(config, motorId_)) {
             motorId_ = InvalidMotorId;
@@ -291,6 +300,14 @@ public:
         controls_.addButton("invalidateReference", true);
         controls_.setLive(invalidateReference);
 
+        controls_.addSelect("homeDirection", homeDirection_, homeDirectionOptions_, 2);
+        controls_.addText("homePosition", homePositionText_, sizeof(homePositionText_));
+        controls_.addText("homeSearchDistance", homeSearchText_, sizeof(homeSearchText_));
+        controls_.addText("homeBackoffDistance", homeBackoffText_, sizeof(homeBackoffText_));
+        controls_.addText("homeFastSpeed", homeFastText_, sizeof(homeFastText_));
+        controls_.addText("homeSlowSpeed", homeSlowText_, sizeof(homeSlowText_));
+        controls_.addButton("home", true);
+        controls_.setLive(controls_.count() - 1);
         controls_.addReadOnly("referenceResult", referenceResult_, sizeof(referenceResult_));
     }
 
@@ -324,6 +341,8 @@ public:
 
                 notifyValuesChanged();
 
+            } else if (std::strcmp(name, "home") == 0) {
+                startHoming();
             } else if (std::strcmp(name, "setReference") == 0) {
                 setManualReference();
 
@@ -413,6 +432,7 @@ public:
 
         updateMotionCompletion(status);
         rebaseRotaryPosition(status);
+        updateHoming(status);
 
         const char* stateName = "Unknown";
 
@@ -444,6 +464,11 @@ public:
     void tick20ms() MM_NONBLOCKING override {
         MoonModule::tick20ms();
         updateKinematicLayoutDisplay();
+        if (auto* layout = registeredLayout()) {
+            MotorSwitchState switches{};
+            if (getSwitches(switches)) layout->publishSwitches(switches);
+            else layout->publishSwitches({});
+        }
     }
 
     void tick1s() MM_NONBLOCKING override {
@@ -470,6 +495,8 @@ public:
     }
 
     void release() override {
+        if (auto* layout = registeredLayout()) layout->publishSwitches({});
+        if (homePhase_ != HomePhase::Idle) finishHoming("Homing cancelled");
         if (service_ && motorId_ != InvalidMotorId)
         {
             MotorStatus status{};
@@ -493,6 +520,7 @@ public:
             service_->unregisterMotor(motorId_);
         }
 
+        lastSwitchCompletion_ = InvalidMotionId;
         motorId_ = InvalidMotorId;
 
         service_ = nullptr;
@@ -745,7 +773,7 @@ public:
     }
 
     bool ready() const {
-        if (!effectivelyEnabled() || !service_ || service_ != MotorService::instance() || motorId_ == InvalidMotorId)
+        if (homePhase_ != HomePhase::Idle || !effectivelyEnabled() || !service_ || service_ != MotorService::instance() || motorId_ == InvalidMotorId)
         {
             return false;
         }
@@ -756,6 +784,8 @@ public:
             !layout->effectivelyEnabled() ||
             !layout->valid() ||
             layout != registeredLayout() ||
+            layout->directionInverted() != registeredConfig_.invertDirection ||
+            !(layout->switchConfig() == registeredConfig_.switches) ||
             !layoutAvailable(layoutName_))
         {
             return false;
@@ -763,8 +793,8 @@ public:
 
         MotorStatus status{};
 
-        return service_->getStatus(motorId_, status) &&
-            status.state != MotorState::Error;
+        MotorSwitchState switches{};
+        return service_->getStatus(motorId_, status) && status.state != MotorState::Error && getSwitches(switches) && !(switches.minimum && switches.maximum);
     }
 
     bool getMotorStatus(MotorStatus& status) const {
@@ -774,10 +804,15 @@ public:
             service_->getStatus(motorId_, status);
     }
 
+    bool getSwitches(MotorSwitchState& state) const {
+        state = {};
+        return service_ && service_ == MotorService::instance() && service_->getSwitches(motorId_, state);
+    }
+
     bool stationary() const {
         MotorStatus status{};
 
-        return getMotorStatus(status) &&
+        return homePhase_ == HomePhase::Idle && getMotorStatus(status) &&
             status.state == MotorState::Idle;
     }
 
@@ -800,6 +835,11 @@ public:
         if (!layout)
             return;
 
+        if (status.lastCompletion.switchHit != MotorSwitch::None && status.lastCompletion.id != lastSwitchCompletion_) {
+            lastSwitchCompletion_ = status.lastCompletion.id;
+            layout->invalidatePosition();
+            if (homePhase_ == HomePhase::Idle) setReferenceResult("Limit hit: reference lost");
+        }
         if (status.state == MotorState::Error) {
             layout->invalidatePosition();
 
@@ -895,6 +935,12 @@ public:
         return service_->run(motorId_, dir, speed);
     }
 
+    bool directionAllowed(int32_t delta) const {
+        MotorSwitchState switches{};
+        return getSwitches(switches) && !(switches.minimum && switches.maximum) &&
+            !(delta < 0 && switches.minimum) && !(delta > 0 && switches.maximum);
+    }
+
     // Physical-unit commands and preflight
 
     bool getMotionLimitsMm(double& minimum, double& maximum) const {
@@ -907,7 +953,7 @@ public:
         MotorStatus status{};
         auto* layout = layoutForMotion(status);
         MotionWarning warning{};
-        if (!layout || !calculateMoveDelta(*layout, status, positionMm, delta, warning) || !delta) return false;
+        if (!layout || !calculateMoveDelta(*layout, status, positionMm, delta, warning) || !delta || !directionAllowed(delta)) return false;
         const auto& c = registeredConfig_;
         // Current ESP32 backend frequency limits and default start speed.
         const uint32_t minimum = c.backendType == MotorBackendType::Rmt ? 32 : 16;
@@ -924,7 +970,7 @@ public:
         int32_t delta = 0;
         MotionWarning warning{};
         return layout && motionLimits(*layout, minimum, maximum) && positionMm >= minimum && positionMm <= maximum &&
-            speedToSteps(speedMmPerSec, speed) && calculateMoveDelta(*layout, status, positionMm, delta, warning);
+            speedToSteps(speedMmPerSec, speed) && calculateMoveDelta(*layout, status, positionMm, delta, warning) && directionAllowed(delta);
     }
 
     bool canSetSpeedMm(double speedMmPerSec) const {
@@ -1031,6 +1077,7 @@ public:
     bool abortMotion() {
         MotorStatus status{};
         if (!getMotorStatus(status)) return false;
+        if (homePhase_ != HomePhase::Idle) finishHoming("Homing aborted");
         if (status.state == MotorState::Idle) return true;
         const bool stopped = service_->abort(motorId_);
         if (auto* layout = registeredLayout()) layout->invalidatePosition();
@@ -1049,6 +1096,7 @@ public:
             return false;
         }
 
+        if (homePhase_ != HomePhase::Idle) finishHoming("Homing stopped");
         return service_->stop(motorId_);
     }
 
@@ -1143,6 +1191,137 @@ protected:
     }
 
 private:
+
+    enum class HomePhase : uint8_t { Idle, Search, VerifyHit, Backoff, VerifyRelease, Approach, VerifyFinal };
+    HomePhase homePhase_ = HomePhase::Idle;
+    MotorSwitch homeSwitch_ = MotorSwitch::None;
+    MotionId homeMotionId_ = InvalidMotionId, lastSwitchCompletion_ = InvalidMotionId;
+    uint8_t homeDirection_ = 0;
+    inline static const char* const homeDirectionOptions_[] = {"Negative", "Positive"};
+    char homePositionText_[24] = "auto", homeSearchText_[24] = "auto", homeBackoffText_[24] = "2";
+    char homeFastText_[16] = "10", homeSlowText_[16] = "5";
+    int8_t homeDir_ = -1;
+    uint32_t homeSearchSteps_ = 0, homeBackoffSteps_ = 0, homeFastSteps_ = 0, homeSlowSteps_ = 0;
+    double homePosition_ = 0;
+    uint32_t homePhaseMs_ = 0, homeStableMs_ = 0;
+    bool homeStableSample_ = false;
+
+    void finishHoming(const char* message) {
+        if (homePhase_ != HomePhase::Idle && service_) service_->endHoming(motorId_);
+        homePhase_ = HomePhase::Idle;
+        homeMotionId_ = InvalidMotionId;
+        setReferenceResult(message);
+    }
+
+    void verifyHome(HomePhase phase) {
+        homePhase_ = phase;
+        homePhaseMs_ = homeStableMs_ = platform::millis();
+        homeStableSample_ = false;
+    }
+
+    bool homeLeg(HomePhase phase, int8_t direction, uint32_t steps, uint32_t speed, MotorSwitch stopAt) {
+        MotorStatus status{};
+        if (!getMotorStatus(status) || status.state != MotorState::Idle) return false;
+        const int64_t target = int64_t(status.position) + int64_t(direction) * steps;
+        if (target < INT32_MIN || target > INT32_MAX || !service_->homeMove(motorId_, int32_t(target), speed, stopAt, homeMotionId_)) return false;
+        homePhase_ = phase;
+        homePhaseMs_ = platform::millis();
+        setReferenceResult(phase == HomePhase::Search ? "Homing: search" : phase == HomePhase::Backoff ? "Homing: backoff" : "Homing: approach");
+        return true;
+    }
+
+    bool homingConfigCurrent(const MotorLayoutBase& layout) const {
+        uint32_t microsteps = 0, fullSteps = 0, maxSpeed = 0, acceleration = 0;
+        double physicalSpeed = 0, physicalAcceleration = 0;
+        if (stepPin != registeredConfig_.stepPin || dirPin != registeredConfig_.dirPin ||
+            !parseUnsigned(microstepsText, microsteps) || microsteps > 256 || (microsteps & (microsteps - 1)) ||
+            !parseUnsigned(fullStepsText, fullSteps) || !parsePositiveDouble(maxSpeedText, physicalSpeed) ||
+            !parsePositiveDouble(accelerationText, physicalAcceleration)) return false;
+        const double calibration = double(fullSteps) * microsteps / layout.unitsPerTurn();
+        return std::isfinite(calibration) && calibration == registeredStepsPerMm_ &&
+            toUnsignedSteps(physicalSpeed * calibration, maxSpeed) && maxSpeed == registeredConfig_.maxSpeed &&
+            toUnsignedSteps(physicalAcceleration * calibration, acceleration) && acceleration == registeredConfig_.acceleration;
+    }
+
+    void startHoming() {
+        // First implementation deliberately requires exclusive manual ownership.
+        if (homePhase_ != HomePhase::Idle) return;
+        if (!commandAllowed(nullptr)) { setReferenceResult("Unassign driver before homing"); return; }
+        auto* layout = layoutForReferencing();
+        if (!layout) return;
+        if (!homingConfigCurrent(*layout)) { setReferenceResult("Prepare pending"); return; }
+        homeDir_ = homeDirection_ == 0 ? -1 : 1;
+        homeSwitch_ = layout->continuousRotation() ? MotorSwitch::Index : homeDir_ < 0 ? MotorSwitch::Minimum : MotorSwitch::Maximum;
+        MotorSwitchState switches{};
+        if (registeredConfig_.switches.pin(homeSwitch_) < 0 || !getSwitches(switches) || (switches.minimum && switches.maximum)) {
+            setReferenceResult("Home switch unavailable"); return;
+        }
+        double search = layout->defaultHomeSearch(), backoff = 0, fast = 0, slow = 0;
+        homePosition_ = layout->defaultHomePosition(homeDir_);
+        if ((std::strcmp(homeSearchText_, "auto") && !parsePositiveDouble(homeSearchText_, search)) ||
+            (std::strcmp(homePositionText_, "auto") && !parseFiniteDouble(homePositionText_, homePosition_)) ||
+            !layout->allowsReference(homePosition_) || !parsePositiveDouble(homeBackoffText_, backoff) || backoff >= search ||
+            !parsePositiveDouble(homeFastText_, fast) || !parsePositiveDouble(homeSlowText_, slow) || slow >= fast ||
+            !toUnsignedSteps(search * registeredStepsPerMm_, homeSearchSteps_) ||
+            !toUnsignedSteps(backoff * registeredStepsPerMm_, homeBackoffSteps_) || homeBackoffSteps_ > uint32_t(INT32_MAX / 2) ||
+            homeSearchSteps_ > uint32_t(INT32_MAX) || !toUnsignedSteps(fast * registeredStepsPerMm_, homeFastSteps_) ||
+            !toUnsignedSteps(slow * registeredStepsPerMm_, homeSlowSteps_) || homeFastSteps_ > maxSpeedSteps_ ||
+            homeSlowSteps_ < (backendType() == MotorBackendType::Rmt ? 32u : 16u)) {
+            setReferenceResult("Invalid homing settings"); return;
+        }
+        MotorStatus status{};
+        if (!getMotorStatus(status) || !service_->beginHoming(motorId_)) { setReferenceResult("Homing unavailable"); return; }
+        homePhase_ = HomePhase::VerifyHit;
+        layout->invalidatePosition();
+        if (!service_->rebaseIdlePosition(motorId_, status.position)) { finishHoming("Homing rebase failed"); return; }
+        lastServicePosition_ = 0;
+        if (switches.active(homeSwitch_)) {
+            verifyHome(HomePhase::VerifyHit);
+            setReferenceResult("Homing: verify switch");
+        } else if (!homeLeg(HomePhase::Search, homeDir_, homeSearchSteps_, homeFastSteps_, homeSwitch_)) {
+            finishHoming("Homing search rejected");
+        }
+    }
+
+    void updateHoming(const MotorStatus& status) {
+        if (homePhase_ == HomePhase::Idle) return;
+        const uint32_t now = platform::millis();
+        if (status.state == MotorState::Error) { finishHoming("Homing motor fault"); return; }
+        if (homePhase_ == HomePhase::Search || homePhase_ == HomePhase::Backoff || homePhase_ == HomePhase::Approach) {
+            if (status.state != MotorState::Idle) {
+                if (uint32_t(now - homePhaseMs_) >= 120000) {
+                    service_->abort(motorId_); finishHoming("Homing timeout");
+                }
+                return;
+            }
+            const auto& completion = status.lastCompletion;
+            if (completion.id != homeMotionId_) { finishHoming("Homing motion lost"); return; }
+            if (homePhase_ == HomePhase::Backoff) {
+                if (completion.reason != MotionCompletion::Completed) { finishHoming("Homing backoff failed"); return; }
+                verifyHome(HomePhase::VerifyRelease);
+            } else {
+                if (completion.reason != MotionCompletion::Aborted || completion.switchHit != homeSwitch_) {
+                    finishHoming("Home switch not reached"); return;
+                }
+                verifyHome(homePhase_ == HomePhase::Search ? HomePhase::VerifyHit : HomePhase::VerifyFinal);
+            }
+            return;
+        }
+        MotorSwitchState switches{};
+        if (!getSwitches(switches) || (switches.minimum && switches.maximum)) { finishHoming("Homing switch fault"); return; }
+        const bool desired = homePhase_ != HomePhase::VerifyRelease;
+        if (switches.active(homeSwitch_) != desired) homeStableSample_ = false;
+        else if (!homeStableSample_) { homeStableSample_ = true; homeStableMs_ = now; }
+        if (uint32_t(now - homePhaseMs_) >= 500) { finishHoming("Home switch not stable"); return; }
+        if (!homeStableSample_ || uint32_t(now - homeStableMs_) < 30) return;
+        if (homePhase_ == HomePhase::VerifyHit) {
+            if (!homeLeg(HomePhase::Backoff, -homeDir_, homeBackoffSteps_, homeSlowSteps_, MotorSwitch::None)) finishHoming("Homing backoff rejected");
+        } else if (homePhase_ == HomePhase::VerifyRelease) {
+            if (!homeLeg(HomePhase::Approach, homeDir_, homeBackoffSteps_ * 2, homeSlowSteps_, homeSwitch_)) finishHoming("Homing approach rejected");
+        } else if (auto* layout = registeredLayout(); layout && layout->referencePosition(homePosition_)) {
+            finishHoming("Homing complete");
+        } else finishHoming("Homing reference failed");
+    }
 
     // Derived kinematic association, never a second persisted reference.
     char kinematicLayoutText_[kNameLen] = "None";
