@@ -12,7 +12,7 @@ inline bool motorMutationAllowed(const char* control) {
     if (!control) return false;
     const char* const runtime[] = {"speedMmPerSec", "distanceMm", "targetPositionMm", "resyncSpeedMmPerSec",
         "direction", "stop", "abort", "cue", "forward", "reverse", "start", "jogForward", "jogReverse",
-        "runForward", "runReverse", "resync", "normal", "crazy", "gravity", "syncTime"};
+        "runForward", "runReverse", "resync", "normal", "crazy", "gravity", "gravityDamping", "syncTime"};
     for (const char* name : runtime) if (std::strcmp(control, name) == 0) return true;
     return false;
 }

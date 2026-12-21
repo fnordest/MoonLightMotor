@@ -1817,7 +1817,15 @@ function renameViewKeys(from, to) {
     for (const [parent, child] of Object.entries(selectedTabs)) if (child === from) selectedTabs[parent] = to;
     if (from in selectedTabs) { selectedTabs[to] = selectedTabs[from]; delete selectedTabs[from]; }
     safeLocalSet(LS_TABS, JSON.stringify(selectedTabs));
-    if (expandedSet.delete(from)) { expandedSet.add(to); saveExpanded(); }
+    // Section and editor disclosure keys are also scoped to a module name.
+    let expandedChanged = false;
+    for (const key of [...expandedSet]) {
+        if (key !== from && !key.startsWith(from + ":")) continue;
+        expandedSet.delete(key);
+        expandedSet.add(to + key.slice(from.length));
+        expandedChanged = true;
+    }
+    if (expandedChanged) saveExpanded();
     for (const key of Object.keys(textareaSizes)) {
         if (!key.startsWith(from + ":")) continue;
         textareaSizes[to + key.slice(from.length)] = textareaSizes[key];
@@ -1838,6 +1846,84 @@ function moduleTitle(mod) {
     const isDefault = mod.name === type || (suffix !== null && /^\d+$/.test(suffix));
     const base = isDefault && first ? first.name : mod.name;
     return parts.length > 1 ? `${base} (${parts.length})` : base;
+}
+
+// View-only layouts. Control names remain the device's API and persistence keys.
+// Unknown controls stay in the main panel, so a newer firmware never loses a command.
+// A future control-section schema can supply this same shape without changing the renderer.
+const CONTROL_SECTIONS = {
+    Watchtower: {
+        main: ["clock", "status", "normal", "crazy", "gravity", "stop", "abort"],
+        sections: [
+            { id: "time", title: "Time synchronization", names: ["hours", "minutes", "syncTime"] },
+            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyPauseMs", "crazyDurationSec"] },
+            { id: "gravity", title: "Gravity settings", names: ["gravityCenterDeg", "gravityDamping", "gravityHourMs", "gravityMinuteMs", "gravityScript"] },
+            { id: "return", title: "Return and alignment", names: ["returnSpeedPercent"] },
+            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing"] },
+        ],
+    },
+};
+
+// Both the initial render and live patch path use the same visible-control layout.
+function controlSections(mod) {
+    const layout = Object.hasOwn(CONTROL_SECTIONS, mod.type) ? CONTROL_SECTIONS[mod.type] : null;
+    if (!layout) return null;
+    const remaining = new Map((mod.controls || []).filter(c => controlRendersGenerically(mod, c)).map(c => [c.name, c]));
+    const take = names => names.flatMap(name => {
+        const c = remaining.get(name);
+        remaining.delete(name);
+        return c ? [c] : [];
+    });
+    const main = take(layout.main);
+    const sections = layout.sections.map(section => ({ ...section, controls: take(section.names) }))
+        .filter(section => section.controls.length);
+    return { main: [...main, ...remaining.values()], sections };
+}
+
+function rememberDisclosure(key, open) {
+    if (open) expandedSet.add(key); else expandedSet.delete(key);
+    saveExpanded();
+}
+
+function appendControlRows(host, mod, controls) {
+    let bank = null;
+    for (const ctrl of controls) {
+        const kind = surfaceBank(ctrl);
+        if (bank && kind !== bank) host.appendChild(surfaceBreak(mod.type, bank));
+        bank = kind;
+        const row = createControl(mod.name, mod.type, ctrl);
+        if (row) host.appendChild(row);
+    }
+}
+
+function appendControlSections(host, mod, layout) {
+    appendControlRows(host, mod, layout.main);
+    for (const section of layout.sections) {
+        const details = document.createElement("details");
+        details.className = "control-section";
+        details.dataset.controlSection = section.id;
+        const key = mod.name + ":section:" + section.id;
+        details.open = expandedSet.has(key);
+        details.addEventListener("toggle", () => rememberDisclosure(key, details.open));
+        const summary = document.createElement("summary");
+        summary.textContent = section.title;
+        details.appendChild(summary);
+        appendControlRows(details, mod, section.controls);
+        host.appendChild(details);
+    }
+}
+
+// Value pushes must not rebuild sections, close editors, or discard a field being edited.
+// Only a real visible-schema change needs the existing structural render path.
+function controlSectionsMatch(host, layout) {
+    const matches = (parent, controls) => {
+        const rows = [...parent.querySelectorAll(":scope > .control-row[data-key]")];
+        return rows.length === controls.length && rows.every((row, i) => row.dataset.key === controls[i].name);
+    };
+    const groups = [...host.querySelectorAll(":scope > details.control-section")];
+    return matches(host, layout.main) && groups.length === layout.sections.length &&
+        groups.every((group, i) => group.dataset.controlSection === layout.sections[i].id &&
+            matches(group, layout.sections[i].controls));
 }
 
 function createCard(mod, depth) {
@@ -2032,7 +2118,9 @@ function createCard(mod, depth) {
     // !c.hidden: else the disclosure could open for a module whose only "visible" controls render
     // elsewhere (e.g. FileManager's filesystem/lastSaved render inside its own panel, not generically).
     const hasVisibleControls = mod.controls && mod.controls.some(c => controlRendersGenerically(mod, c));
-    const wrapInDetails = depth > 0 && acceptsNewChildren(mod) && hasVisibleControls;
+    const layout = controlSections(mod);
+    // A grouped command panel keeps its main controls visible even if it later accepts children.
+    const wrapInDetails = !layout && depth > 0 && acceptsNewChildren(mod) && hasVisibleControls;
     const controlsBox = wrapInDetails ? (() => {
         const d = document.createElement("details");
         d.className = "card-controls-collapse";
@@ -2066,17 +2154,8 @@ function createCard(mod, depth) {
         controlsBox.appendChild(row);
     }
 
-    if (mod.controls) {
-        let bank = null;
-        for (const ctrl of mod.controls) {
-            if (!controlRendersGenerically(mod, ctrl)) continue;
-            const kind = surfaceBank(ctrl);
-            if (bank && kind !== bank) controlsBox.appendChild(surfaceBreak(mod.type, bank));
-            bank = kind;
-            const row = createControl(mod.name, mod.type, ctrl);
-            if (row) controlsBox.appendChild(row);
-        }
-    }
+    if (layout) appendControlSections(controlsBox, mod, layout);
+    else if (mod.controls) appendControlRows(controlsBox, mod, mod.controls.filter(c => controlRendersGenerically(mod, c)));
 
     // File Manager: a modern expand/collapse folder tree + inline text editor. Browsing is UI-side
     // over /api/dir; a create/delete is a POST/DELETE /api/dir?path= call (the path rides the request,
@@ -2642,6 +2721,8 @@ function showTarget(type, control, reveal) {
     if (reveal && collapse) collapse.open = true;
     const target = (control && card.querySelector(`.control-row[data-control="${cssEscape(control)}"]`)) || card;
     if (!reveal) return target;
+    // A guided step may point into a collapsed control section.
+    for (let d = target.closest("details"); d && card.contains(d); d = d.parentElement.closest("details")) d.open = true;
     target.scrollIntoView({ block: "center", behavior: "smooth" });
     target.classList.remove("walk-target");
     void target.offsetWidth;   // restart the highlight when the same target is shown again
@@ -4893,7 +4974,7 @@ function updateValues() {
             if (!statusRow) {
                 // Card exists but had no status at build time: insert now before first control.
                 const card = queryByName(`.card[data-module="${cssEscape(mod.name)}"]`, "data-module", mod.name);
-                const host = card && (card.querySelector(".card-controls-collapse") || card);
+                const host = card && (card.querySelector(":scope > .card-controls-collapse") || card);
                 if (host) {
                     statusRow = document.createElement("div");
                     statusRow.className = "control-row";
@@ -4908,7 +4989,7 @@ function updateValues() {
                     statusRow.appendChild(label);
                     statusRow.appendChild(val);
                     // Insert before first .control-row, or append.
-                    const firstRow = host.querySelector(".control-row");
+                    const firstRow = host.querySelector(":scope > .control-row, :scope > .control-section");
                     firstRow ? host.insertBefore(statusRow, firstRow) : host.appendChild(statusRow);
                 }
             } else {
@@ -4989,6 +5070,16 @@ function syncVisibleControls(mod) {
         const sel = (mod.controls.find(c => c.name === "image") || {}).value;
         const shown = [...strip.children].findIndex(t => t.classList.contains("tab-active"));
         if (sel !== undefined && shown >= 0 && shown !== sel) { renderCards(); return true; }
+    }
+
+    const layout = controlSections(mod);
+    if (layout) {
+        if (controlSectionsMatch(host, layout)) return false;
+        // A grouped module can gain/lose a section when its visible schema changes. Preserve
+        // the normal deferred-render rule for edits and native select popups.
+        if (userIsEditing()) structuralRenderPending = true;
+        else renderCards();
+        return true;
     }
 
     const wantNames = mod.controls.filter(c => controlRendersGenerically(mod, c)).map(c => c.name);
@@ -5848,7 +5939,7 @@ function attachDragHandlers(card, mod) {
     // drag at mousedown when the grab landed on a control, re-enable on
     // mouseup so the next click on the card body can still drag.
     const gate = (e) => {
-        card.draggable = !e.target.closest(".control-row, .card-controls-collapse > summary, .card-name-field");
+        card.draggable = !e.target.closest(".control-row, .card-controls-collapse > summary, .control-section > summary, .card-name-field");
     };
     card.addEventListener("mousedown", gate, true);   // capture: runs before the input
     card.addEventListener("touchstart", gate, {capture: true, passive: true});
@@ -8808,6 +8899,10 @@ function buildFilePathControl(row, label, key, moduleName, ctrl) {
     bar.appendChild(picker);
     const tools = document.createElement("div");
     tools.className = "fileedit-tools";
+    const editorToggle = document.createElement("button");
+    editorToggle.type = "button";
+    editorToggle.className = "card-btn fileedit-toggle";
+    tools.appendChild(editorToggle);
     tools.appendChild(saveBtn);
     tools.appendChild(popBtn);
     if (dir) { tools.appendChild(newBtn); tools.appendChild(shareBtn); tools.appendChild(delBtn); }
@@ -8817,6 +8912,19 @@ function buildFilePathControl(row, label, key, moduleName, ctrl) {
     const pane = document.createElement("div");
     pane.className = "control-fileedit";
     stack.appendChild(pane);
+    // Collapse only the inline editor, not the picker or file actions. Keep the editor mounted:
+    // its unsaved text, caret, error marks and size survive the view toggle.
+    const editorViewKey = key + ":editor";
+    const setEditorOpen = (open, remember = true) => {
+        pane.hidden = !open;
+        editorToggle.textContent = open ? "▾" : "▸";
+        editorToggle.title = open ? "Hide inline editor" : "Show inline editor";
+        editorToggle.setAttribute("aria-label", editorToggle.title);
+        editorToggle.setAttribute("aria-expanded", String(open));
+        if (remember) rememberDisclosure(editorViewKey, open);
+    };
+    setEditorOpen(expandedSet.has(editorViewKey), false);
+    editorToggle.addEventListener("click", () => setEditorOpen(pane.hidden));
 
     // Saving re-derives on the device: a written file asks the tree to re-prepare, so the
     // module recompiles or reloads on its own. The browser sends nothing extra.
@@ -8969,6 +9077,7 @@ function buildFilePathControl(row, label, key, moduleName, ctrl) {
         dragTs[key] = Date.now();
         sendControl(moduleName, ctrl.name, name);
         await editor.load(pathOf(name));
+        setEditorOpen(true);
         editor.textarea.focus();
     });
 

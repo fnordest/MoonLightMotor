@@ -1,0 +1,13 @@
+PASS: five collapsed groups, all controls rendered once, stop and abort dispatch their original API commands
+PASS: live values update without replacing editor or group DOM
+PASS: editor collapse and reopen retain unsaved text, even when save fails
+PASS: disclosure state survives card rebuild
+PASS: saved disclosure state restored in a fresh page
+PASS: disclosure state follows module rename
+PASS: parent main controls remain visible if future child roles are accepted
+PASS: unknown controls remain visible; hidden-flag schema changes remove empty groups and converge
+PASS: ordinary leaf rendering unchanged; editor toggle available generically
+PASS: editor toolbar fits narrow cards
+Page errors: []
+PASS: Node.js module syntax check
+PASS: unified patch applies to baseline and reproduces both replacement files

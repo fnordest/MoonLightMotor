@@ -18,6 +18,7 @@ bool executableMemory = true;
 unsigned allocations = 0, dirtyCalls = 0, moves = 0, posMoves = 0, negMoves = 0;
 uint32_t lastDirLevel = 0;
 int32_t lastCommandSteps = 0;
+unsigned pendulumMoves = 0;
 struct SimMotor { bool inverted = false; int64_t left = 0; bool active = false; bool continuous = false; int dir = 1; uint32_t speed = 0; };
 class SimBackend final : public mm::MotorBackend {
 public:
@@ -28,7 +29,11 @@ public:
         lastCommandSteps = steps; lastDirLevel = mm::motorDirectionLevel(m.dir, m.inverted);
         ++moves; if (steps > 0) ++posMoves; else ++negMoves; return true;
     }
-    bool moveProfile(void* h, int32_t n, uint32_t s, const mm::MotionProfile&) override { return move(h,n,s); }
+    bool moveProfile(void* h, int32_t n, uint32_t s, const mm::MotionProfile& profile) override {
+        if (!move(h,n,s)) return false;
+        if (profile.pendulum) ++pendulumMoves;
+        return true;
+    }
     bool run(void* h, int8_t d, uint32_t speed) override {
         auto& m = *static_cast<SimMotor*>(h); if (m.active) return false;
         m.dir = d; m.speed = speed; m.active = m.continuous = true; return true;
@@ -212,13 +217,31 @@ int main() {
     moonlive::MoonLive native;
     assert(native.compile(scriptText.c_str(),moonlive::motorSwingBuiltins(),moonlive::motorSwingSysVars()));
     int32_t next=0, duration=0;
-    assert(moonlive::motorSwing(native,0,-18000,72,1800,2400,0,next,duration)&&next==12960&&duration==1800);
-    assert(moonlive::motorSwing(native,1,10000,72,1800,2400,1,next,duration)&&next==-7200&&duration==2400);
-    assert(moonlive::motorSwing(native,1,100,72,1800,2400,2,next,duration)&&next==0);
+    assert(moonlive::motorSwing(native,0,-18000,72,1800,2400,0,next,duration)&&next==12960&&duration>1800);
+    assert(moonlive::motorSwing(native,1,10000,72,1800,2400,1,next,duration)&&next==-7200&&duration>2400);
+    for (uint8_t retention : {10, 25, 72, 90}) {
+        for (int32_t displacement : {-18000, -10000, 10000, 18000}) {
+            assert(moonlive::motorSwing(native,0,displacement,retention,1800,2400,0,next,duration));
+            assert(next == -(displacement * retention) / 100);
+        }
+    }
+    assert(moonlive::motorSwing(native,1,25,72,1800,2400,2,next,duration)&&next==0&&duration==1200);
+    assert(moonlive::motorSwingHalfPeriod(0,1800,false)==1800);
+    assert(moonlive::motorSwingHalfPeriod(9000,1800,false)>1800);
+    assert(moonlive::motorSwingHalfPeriod(16500,1800,false)>moonlive::motorSwingHalfPeriod(9000,1800,false));
+    assert(moonlive::motorSwingHalfPeriod(18000,10000,false)==10000);
     CoordinatedMotionPlanner::Profile gravityProfile{};
     assert(moonlive::motorSwingProfile({4000,32,1000,100,300,200,500},1800,gravityProfile));
-    assert(gravityProfile.speed==1000 && gravityProfile.acceleration==200 && gravityProfile.deceleration==200 && gravityProfile.brakeAcceleration==500);
-    pass("MoonLive native signed turning points, hand periods and capped profiles");
+    assert(gravityProfile.speed==632 && gravityProfile.acceleration==200 && gravityProfile.deceleration==200 && gravityProfile.brakeAcceleration==500);
+    assert(moonlive::motorSwingProfile({4000,32,10000,100,20000,20000,500},4000,gravityProfile));
+    assert(gravityProfile.speed==1570 && gravityProfile.acceleration==1233);
+    pass("MoonLive native damping at four settings, both signs, nonlinear period and capped profiles");
+    // Existing scripts keep the old six system slots and remain executable.
+    assert(native.compile("class Old { int nextAngle() { return -div(displacement * damping, 100); } int swingMs() { return hourHalfMs; } }",
+                          moonlive::motorSwingBuiltins(),moonlive::motorSwingSysVars()));
+    assert(moonlive::motorSwing(native,0,10000,25,1800,2400,0,next,duration)&&next==-2500&&duration==1800);
+    assert(moonlive::motorSwing(native,0,10000,90,1800,2400,0,next,duration)&&next==-9000&&duration==1800);
+    pass("legacy Gravity script ABI and damping values preserved");
     // The gravity vocabulary does not contain GPIO or direct service/motor commands.
     assert(!native.compile("class Bad { int nextAngle() { return gpioWrite(1,1); } }",
                           moonlive::motorSwingBuiltins(),moonlive::motorSwingSysVars()));
@@ -235,7 +258,24 @@ int main() {
         MotorStatus first{}; assert(hand->getMotorStatus(first));
         assert(std::abs(double(first.targetPosition)-first.position)/hand->stepsPerUnit()>180.0);
     }
-    for (unsigned i=0;i<20000 && std::strcmp(text(tower,"status"),"Gravity: settled");++i) step(s);
+    assert(pendulumMoves==2);
+    assert(std::strncmp(text(tower,"gravityHourSwing"),"72%:",4)==0);
+    assert(std::strncmp(text(tower,"gravityMinuteSwing"),"72%:",4)==0);
+    // Live damping is safe: the current endpoint remains fixed; subsequent swings use the new value.
+    MotorStatus activeBefore{}, activeAfter{};
+    assert(h->getMotorStatus(activeBefore));
+    assert(service->anyMotionActive());
+    ok(s,"Tower","gravityDamping",R"({"value":25})");
+    assert(h->getMotorStatus(activeAfter) && activeAfter.targetPosition==activeBefore.targetPosition);
+    assert(s.setControl("Tower","gravityCenterDeg",R"({"value":90})")==R::ReadOnly);
+    bool hourUpdated=false, minuteUpdated=false;
+    for (unsigned i=0;i<20000 && std::strcmp(text(tower,"status"),"Gravity: settled");++i) {
+        step(s);
+        hourUpdated |= std::strncmp(text(tower,"gravityHourSwing"),"25%:",4)==0;
+        minuteUpdated |= std::strncmp(text(tower,"gravityMinuteSwing"),"25%:",4)==0;
+    }
+    assert(hourUpdated && minuteUpdated);
+    pass("live damping takes effect on both next swings without retargeting the active move");
     assert(std::strcmp(text(tower,"status"),"Gravity: settled")==0);
     assert(posMoves>p && negMoves>n);
     assert(std::abs(h->rotaryMotorLayout()->angle()-180)<0.2 && std::abs(m->rotaryMotorLayout()->angle()-180)<0.2);

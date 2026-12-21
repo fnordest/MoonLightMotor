@@ -561,6 +561,7 @@ bool beginMotion(BackendHandle& h, int8_t direction, uint32_t steps, uint32_t sp
         if (profile->acceleration) config.acceleration = profile->acceleration;
         if (profile->deceleration) config.deceleration = profile->deceleration;
         if (profile->brakeAcceleration) config.brakeAcceleration = profile->brakeAcceleration;
+        config.pendulum = profile->pendulum;
     }
 
     // Initialize the appropriate motion profile.

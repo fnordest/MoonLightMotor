@@ -178,7 +178,18 @@ bool MotionPlanner::begin(uint32_t steps, const MotionConfig& config) {
         std::max(effectiveStartSpeedSquared_,
                  calculatedPeakSquared);
 
+    if (config_.pendulum) {
+        // v² = 4*V²*x*(1-x), x = travelled fraction. Maximum |a| = 2*V²/d.
+        // Precompute a Q48 reciprocal; no floating point or division per pulse.
+        pendulumPhaseScale_ = (uint64_t{1} << 48) / steps;
+        pendulumPeakSquared_ = std::min(cruiseSpeedSquared,
+            uint64_t(std::min(config_.acceleration, config_.deceleration)) * steps / 2);
+    } else {
+        pendulumPhaseScale_ = pendulumPeakSquared_ = 0;
+    }
+
     active_ = true;
+
     return true;
 }
 
@@ -200,6 +211,8 @@ bool MotionPlanner::beginContinuous(const MotionConfig& config) {
     }
 
     config_ = config;
+    config_.pendulum = false;
+    pendulumPhaseScale_ = pendulumPeakSquared_ = 0;
 
     config_.startSpeed = std::min(
         config_.startSpeed,
@@ -365,11 +378,17 @@ uint64_t MotionPlanner::normalSpeedSquared(uint32_t stepIndex) const {
             speedLimit, transitionLimit);
     }
 
-    return std::min({
-        speedLimit,
-        accelerationLimit,
-        decelerationLimit
-    });
+    if (config_.pendulum) {
+        constexpr uint64_t one = uint64_t{1} << 16;
+        const uint64_t x = std::min(one, (uint64_t(stepIndex) * pendulumPhaseScale_ + (uint64_t{1} << 31)) >> 32);
+        const uint64_t factor = (4 * x * (one - x)) >> 16;
+        // Split the multiplication so even a full uint64_t peak cannot overflow.
+        const uint64_t curved = (pendulumPeakSquared_ >> 16) * factor +
+            ((pendulumPeakSquared_ & (one - 1)) * factor >> 16);
+        speedLimit = std::min(speedLimit, std::max(effectiveStartSpeedSquared_, curved));
+    }
+
+    return std::min({speedLimit, accelerationLimit, decelerationLimit});
 }
 
 bool MotionPlanner::isStopping() const {

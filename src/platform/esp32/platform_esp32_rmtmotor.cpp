@@ -871,6 +871,7 @@ bool Esp32RmtMotorBackend::beginMotion(void* handle, int8_t dir, uint32_t steps,
         if (profile->acceleration) moveConfig.acceleration = profile->acceleration;
         if (profile->deceleration) moveConfig.deceleration = profile->deceleration;
         if (profile->brakeAcceleration) moveConfig.brakeAcceleration = profile->brakeAcceleration;
+        moveConfig.pendulum = profile->pendulum;
     }
     const bool plannerReady = continuous
         ? state->planner.beginContinuous(moveConfig)

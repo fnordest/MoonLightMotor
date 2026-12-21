@@ -51,6 +51,7 @@ namespace mm {
         uint32_t acceleration = 0;
         uint32_t deceleration = 0;
         uint32_t brakeAcceleration = 0;
+        bool pendulum = false;  // Finite move only; ordinary profiles are unchanged.
     };
 
     enum class MotionMode : uint8_t {

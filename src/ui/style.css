@@ -649,6 +649,23 @@ body.panel-resizing.corner { cursor: nesw-resize; }
     color: var(--fg);
 }
 
+/* Optional sections inside a module's own controls. Collapse is browser view state only. */
+.control-section {
+    border-top: 1px solid var(--border);
+    margin-top: 6px;
+    padding-top: 4px;
+}
+.control-section > summary {
+    cursor: pointer;
+    user-select: none;
+    color: var(--fg-muted);
+    font-size: 0.9em;
+    padding: 5px 0;
+}
+.control-section > summary:hover,
+.control-section[open] > summary { color: var(--fg); }
+
+
 .card-title {
     display: flex;
     align-items: center;
@@ -2203,6 +2220,8 @@ body.help-hidden .control-row.has-help { margin-bottom: 6px; }
    A card is one of several on screen, so it starts shorter than the modal. */
 .fm-editor-stack { height: 240px; }
 .control-fileedit .fm-editor-stack { height: 200px; }
+.control-fileedit[hidden] { display: none; }
+.fileedit-toggle { flex: 0 0 26px; font-size: 14px; }
 .control-fileedit .fm-editor-foot { padding: 6px 10px; }
 
 /* Picker row ABOVE the editor, as one column. A .control-row is a flex row, so the two have to be
@@ -2217,13 +2236,13 @@ body.help-hidden .control-row.has-help { margin-bottom: 6px; }
 .control-row:has(.control-fileedit-stack) .control-label { padding-top: 6px; }
 
 /* The picker row itself: file chooser, save, popup, new, delete, then the status text. */
-.fileedit-bar { display: flex; align-items: center; gap: 6px; }
+.fileedit-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 /* The file actions ride the RIGHT edge as one tight group, so the picker keeps everything left
    over: a file name is the one thing here that is long and worth reading in full. */
 /* The card's own action buttons (.card-btn, 26x26 outlined), so the editor's four read as part of
    the card rather than as a second toolbar. 3px apart: they are one cluster, and every pixel here
    is a pixel the file name does not get. */
-.fileedit-tools { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+.fileedit-tools { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; max-width: 100%; flex-wrap: wrap; }
 /* ⎘ (store) and ⤢ (expand) are drawn small inside their em box, where × and + fill theirs, so at
    the shared 12px they read as specks next to the others. Sized per GLYPH rather than by raising
    .card-btn, which would make every card's × and + oversized to fix two symbols here. */

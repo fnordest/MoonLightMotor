@@ -42,6 +42,8 @@ public:
         controls_.addControl("gravityCenterDeg", gravityCenterDeg_, 0, 359);
         controls_.setNumberField(controls_.count() - 1);
         controls_.addControl("gravityDamping", gravityDamping_, 10, 90);
+        controls_.addReadOnly("gravityHourSwing", gravitySwingText_[0], sizeof(gravitySwingText_[0]));
+        controls_.addReadOnly("gravityMinuteSwing", gravitySwingText_[1], sizeof(gravitySwingText_[1]));
         controls_.addControl("gravityHourMs", gravityHourMs_, 250, 10000);
         controls_.setNumberField(controls_.count() - 1);
         controls_.addControl("gravityMinuteMs", gravityMinuteMs_, 250, 10000);
@@ -200,6 +202,7 @@ private:
     uint16_t gravityCenterDeg_ = 180, gravityHourMs_ = 1800, gravityMinuteMs_ = 2400;
     uint8_t gravityDamping_ = 72;
     double gravityCenter_[2]{};
+    char gravitySwingText_[2][64] = {"--", "--"};
     uint8_t gravitySwings_[2]{};
     bool gravitySettled_[2]{}, gravityReload_ = false, gravityWaitForStop_ = false;
     int64_t crazyDeadlineUs_ = 0;
@@ -310,9 +313,9 @@ private:
         return true;
     }
 
-    bool launch(uint8_t i, double target, const CoordinatedMotionPlanner::Profile& p) {
+    bool launch(uint8_t i, double target, const CoordinatedMotionPlanner::Profile& p, bool pendulum = false) {
         auto* driver = motorDriver(i);
-        MotionProfile profile{p.startSpeed, p.acceleration, p.deceleration, p.brakeAcceleration};
+        MotionProfile profile{p.startSpeed, p.acceleration, p.deceleration, p.brakeAcceleration, pendulum};
         std::snprintf(driverNames_[i], sizeof(driverNames_[i]), "%s", driver->name());
         const auto result = driver->moveAbsoluteDeg(target, p.speed / driver->stepsPerUnit(), kinematicsLayer(), &profile);
         if (!result.accepted || !result.started) return false;
@@ -358,6 +361,7 @@ private:
             gravityCenter_[i] = WatchtowerLayout::nearestPosition(driver->rotaryMotorLayout()->position(), gravityCenterDeg_);
             gravitySwings_[i] = 0;
             gravitySettled_[i] = false;
+            std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "--");
         }
         return true;
     }
@@ -374,6 +378,8 @@ private:
             std::abs(offset) > 180.0 + 0.5 / stepsPerDegree) return false;
         if (std::abs(offset) * stepsPerDegree <= 0.5 + 1e-8) {
             gravitySettled_[i] = true;
+            std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "Settled");
+            notifyValuesChanged();
             return true;
         }
         if (gravitySwings_[i] >= 64) return false;
@@ -381,12 +387,23 @@ private:
         int32_t next = 0, duration = 0;
         if (!moonlive::motorSwing(gravityScript_.engine(), i, displacement, gravityDamping_,
                                  gravityHourMs_, gravityMinuteMs_, gravitySwings_[i], next, duration)) return false;
-        const double target = gravityCenter_[i] + next / 100.0;
+        double target = gravityCenter_[i] + next / 100.0;
+        // At coarse resolutions, rounding can preserve amplitude indefinitely. Finish at
+        // the nearest representable bottom instead of bouncing between adjacent steps.
+        const double roundedOffset = offset + std::round((target - current) * stepsPerDegree) / stepsPerDegree;
+        if (next != 0 && (std::abs(roundedOffset) >= std::abs(offset) - 1e-8 ||
+            std::abs(target - current) * stepsPerDegree < 0.5)) {
+            target = gravityCenter_[i];
+            duration = moonlive::motorSwingHalfPeriod(displacement, i == 0 ? gravityHourMs_ : gravityMinuteMs_, true);
+        }
         CoordinatedMotionPlanner::Axis axis{};
         CoordinatedMotionPlanner::Profile profile{};
         int32_t delta = 0;
         if (!driver->plannedAbsoluteSteps(target, delta, axis) || !moonlive::motorSwingProfile(axis, duration, profile) ||
-            !launch(i, target, profile)) return false;
+            !launch(i, target, profile, true)) return false;
+        std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "%u%%: %+.2f -> %+.2f deg, %.2fs",
+                      unsigned(gravityDamping_), offset, offset + delta / stepsPerDegree, duration / 1000.0);
+        notifyValuesChanged();
         ++gravitySwings_[i];
         return true;
     }

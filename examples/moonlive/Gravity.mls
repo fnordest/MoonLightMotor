@@ -1,11 +1,9 @@
 class Gravity {
     int nextAngle() {
-        if (abs(displacement) <= 150) { return 0; }
-        return -div(displacement * damping, 100);
+        return dampedAngle;
     }
 
     int swingMs() {
-        if (axis == 0) { return hourHalfMs; }
-        return minuteHalfMs;
+        return halfPeriodMs;
     }
 }

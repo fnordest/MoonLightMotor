@@ -12,6 +12,7 @@ struct MotionConfig {
     uint32_t acceleration = 1000;
     uint32_t deceleration = 1000;
     uint32_t brakeAcceleration = 1000;
+    bool pendulum = false;  // Optional smooth finite-move velocity envelope.
 };
 
 struct MotionSample {
@@ -65,6 +66,7 @@ private:
 
     uint64_t effectiveStartSpeedSquared_ = 0;
     uint64_t peakSpeedSquared_ = 0;
+    uint64_t pendulumPhaseScale_ = 0, pendulumPeakSquared_ = 0;
 
     std::atomic<bool> stopRequested_{false};
 
