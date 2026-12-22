@@ -1,0 +1,901 @@
+diff --git a/src/motor/kinematics/controllers/MasterSlave.h b/src/motor/kinematics/controllers/MasterSlave.h
+index e23cae5..4f67404 100755
+--- a/src/motor/kinematics/controllers/MasterSlave.h
++++ b/src/motor/kinematics/controllers/MasterSlave.h
+@@ -2,6 +2,9 @@
+ 
+ #include "motor/kinematics/KinematicsBase.h"
+ #include "motor/kinematics/layouts/MasterSlaveLayout.h"
++#include "motor/kinematics/programs/MotorProgramBase.h"
++#include "motor/util/MotorProgramLock.h"
++#include "platform/platform_clock.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -29,6 +32,8 @@ public:
+         return "↔️";
+     }
+ 
++    const char* acceptsChildRoles() const override { return "motorprogram"; }
++
+     void defineControls() override {
+         const uint8_t speedControl = controls_.count();
+         controls_.addControl("speedMmPerSec", speedMmPerSec_, 1, 255);
+@@ -47,6 +52,9 @@ public:
+         controls_.addReadOnly("slaveTargetMm", targetText_, sizeof(targetText_));
+         controls_.addReadOnly("syncErrorMm", errorText_, sizeof(errorText_));
+         controls_.addReadOnly("status", statusText_, sizeof(statusText_));
++        controls_.addReadOnly("activeProgram", programText_, sizeof(programText_));
++        controls_.addReadOnly("commonTravelMm", commonTravelText_, sizeof(commonTravelText_));
++        KinematicsBase::defineControls();
+     }
+ 
+     void onControlChanged(const char* name) override {
+@@ -54,8 +62,14 @@ public:
+             if (std::strcmp(name, "abort") == 0) {
+                 abortAxes("Abort requested");
+             } else if (std::strcmp(name, "stop") == 0) {
+-                if (tracking()) requestStop("Stop requested");
+-                else stopMotion();
++                if (activeProgram_ || pendingProgram_) stopProgram("Stop requested");
++                else {
++                    cancelPrograms();
++                    if (tracking()) requestStop("Stop requested");
++                    else { stopMotion(); motionStatus_ = "Stopped"; }
++                }
++            } else if (activeProgram_ || pendingProgram_) {
++                // Program owns the pair until an explicit stop or program switch.
+             } else if (std::strcmp(name, "speedMmPerSec") == 0) {
+                 updateSpeed();
+             } else if (std::strcmp(name, "resync") == 0) {
+@@ -78,15 +92,17 @@ public:
+     void tick20ms() MM_NONBLOCKING override {
+         KinematicsBase::tick20ms();
+         monitorMotion();
++        tickProgram(static_cast<int64_t>(platform::uptimeUs()));
+         updateSynchronization();
+     }
+ 
+     void onEnabled(bool enabled) override {
+-        if (!enabled && tracking()) requestStop("Controller disabled");
++        if (!enabled) { cancelPrograms(); if (tracking()) requestStop("Controller disabled"); }
+         KinematicsBase::onEnabled(enabled);
+     }
+ 
+     void release() override {
++        cancelPrograms();
+         if (tracking()) requestStop("Controller released");
+         KinematicsBase::release();
+     }
+@@ -116,6 +132,13 @@ private:
+     bool stopping_ = false;
+     bool resyncing_ = false;
+     const char* motionStatus_ = nullptr;
++    MotorProgramBase* activeProgram_ = nullptr;
++    MotorProgramBase* pendingProgram_ = nullptr;
++    MotorProgramLock programLock_;
++    int64_t requestedUs_ = 0;
++    bool programSettled_ = false, endingProgram_ = false;
++    char programText_[kNameLen] = "--";
++    char commonTravelText_[48] = "--";
+ 
+     // Derived synchronization and motion status display.
+     char targetText_[24] = "--";
+@@ -136,82 +159,216 @@ private:
+             scheduler->topOfType("MotorDrivers"), driverNames_[axis], ModuleRole::MotorDriver)) : nullptr;
+     }
+ 
+-    /// Intersect travel limits and preflight both axes before starting either.
+-    void startMove(int direction, bool run, bool absolute) {
+-        monitorMotion();
+-        if (tracking()) return;
+-        auto* layout = kinematicLayout();
+-        auto* layer = kinematicsLayer();
++    struct Travel { double lo = 0, hi = 0, slo = 0, shi = 0, m = 0, s = 0; };
++
++    /// Common master travel in physical mm; synchronize both positions first.
++    bool commonTravel(Travel& t) {
++        auto* layout = kinematicLayout(); auto* layer = kinematicsLayer();
+         if (!layout || !ready() || !layer->stationary()) {
+-            motionStatus_ = "Drivers or layout not ready";
+-            return;
++            motionStatus_ = "Drivers or layout not ready"; return false;
+         }
+-        auto* master = motorDriver(0);
+-        auto* slave = motorDriver(1);
++        auto* master = motorDriver(0); auto* slave = motorDriver(1);
+         if (!master || !slave || !master->linearMotorLayout() || !slave->linearMotorLayout()) {
+-            motionStatus_ = "Linear axes required";
+-            return;
++            motionStatus_ = "Linear axes required"; return false;
+         }
+-        double lo = 0, hi = 0, slo = 0, shi = 0;
+-        if (!master->getMotionLimitsMm(lo, hi) || !slave->getMotionLimitsMm(slo, shi)) {
+-            motionStatus_ = "Invalid motion limits";
+-            return;
++        MotorStatus m{}, s{};
++        if (!master->getMotorStatus(m) || !slave->getMotorStatus(s)) return false;
++        master->syncLayoutPosition(m); slave->syncLayoutPosition(s);
++        if (!master->referenced() || !slave->referenced() ||
++            !master->getMotionLimitsMm(t.lo, t.hi) || !slave->getMotionLimitsMm(t.slo, t.shi)) {
++            motionStatus_ = "Invalid motion limits"; return false;
+         }
+-        const double a = layout->masterPositionMm(slo), b = layout->masterPositionMm(shi);
+-        lo = std::max(lo, std::min(a, b));
+-        hi = std::min(hi, std::max(a, b));
+-        const double m = master->motorLayout()->positionMm(), s = slave->motorLayout()->positionMm();
+-        if (!std::isfinite(a) || !std::isfinite(b) || lo >= hi ||
+-            !std::isfinite(m) || !std::isfinite(s)) {
+-            motionStatus_ = "Outside common travel range";
+-            return;
++        const double a = layout->masterPositionMm(t.slo), b = layout->masterPositionMm(t.shi);
++        t.lo = std::max(t.lo, std::min(a, b)); t.hi = std::min(t.hi, std::max(a, b));
++        t.m = master->motorLayout()->positionMm(); t.s = slave->motorLayout()->positionMm();
++        if (!std::isfinite(a) || !std::isfinite(b) || t.lo >= t.hi || !std::isfinite(t.m) || !std::isfinite(t.s)) {
++            motionStatus_ = "Outside common travel range"; return false;
+         }
+-        if (std::abs(layout->slavePositionMm(m) - s) > alignmentToleranceMm_) {
+-            motionStatus_ = "Align axes before movement";
+-            return;
++        if (std::abs(layout->slavePositionMm(t.m) - t.s) > alignmentToleranceMm_) {
++            motionStatus_ = "Align axes before movement"; return false;
+         }
+-        const double requested = absolute ? targetPositionMm_ : run ? (direction > 0 ? hi : lo) : m + direction * static_cast<double>(distanceMm_);
+-        // A clamped target must not reverse an outward jog or run into an inward move.
+-        if ((m > hi && requested >= m) || (m < lo && requested <= m) ||
+-            (run && ((m >= hi && direction > 0) || (m <= lo && direction < 0)))) {
+-            motionStatus_ = "Move inward from common limit";
+-            return;
++        return true;
++    }
++
++    /// Manual moves retain inward recovery and target clamping.
++    void startMove(int direction, bool run, bool absolute) {
++        monitorMotion();
++        if (tracking() || activeProgram_ || pendingProgram_) return;
++        Travel t{};
++        if (!commonTravel(t)) return;
++        const double requested = absolute ? targetPositionMm_ : run ? (direction > 0 ? t.hi : t.lo) : t.m + direction * static_cast<double>(distanceMm_);
++        if ((t.m > t.hi && requested >= t.m) || (t.m < t.lo && requested <= t.m) ||
++            (run && ((t.m >= t.hi && direction > 0) || (t.m <= t.lo && direction < 0)))) {
++            motionStatus_ = "Move inward from common limit"; return;
+         }
+-        const double target = std::max(lo, std::min(hi, requested));
+-        const double slaveTarget = std::max(slo, std::min(shi, layout->slavePositionMm(target)));
+-        const double dm = target - m, ds = slaveTarget - s;
+-        if (dm == 0.0) { motionStatus_ = "No master travel remaining"; return; }
+-        if (ds * dm * layout->ratio() <= 0.0) { motionStatus_ = "Align axes before movement"; return; }
+-        int32_t delta[2]{};
+-        CoordinatedMotionPlanner::Profile planned[2]{};
++        const double target = std::clamp(requested, t.lo, t.hi);
++        if (launchMove(t, target, nullptr)) motionStatus_ = requested != target || run ? "Moving to common limit" : "Moving";
++    }
++
++    /// One virtual master target, two proportional physical moves. No independent fallback.
++    bool launchMove(const Travel& t, double target, const MotorProgramMove* move) {
++        auto* layout = kinematicLayout(); auto* master = motorDriver(0); auto* slave = motorDriver(1);
++        if (!std::isfinite(target) || target < t.lo || target > t.hi) return false;
++        const double slaveTarget = std::clamp(layout->slavePositionMm(target), t.slo, t.shi);
++        const double dm = target - t.m, ds = slaveTarget - t.s;
++        if (dm == 0.0) { motionStatus_ = "No master travel remaining"; return false; }
++        if (ds * dm * layout->ratio() <= 0.0) { motionStatus_ = "Align axes before movement"; return false; }
++        int32_t delta[2]{}; CoordinatedMotionPlanner::Profile planned[2]{};
+         if (!master->plannedAbsoluteSteps(target, delta[0], axes_[0]) ||
+-            !slave->plannedAbsoluteSteps(slaveTarget, delta[1], axes_[1]) ||
+-            !CoordinatedMotionPlanner::plan(axes_, 2, speedMmPerSec_ * master->stepsPerMm() / axes_[0].steps, planned)) {
+-            motionStatus_ = "Coordinated profile rejected";
+-            return;
++            !slave->plannedAbsoluteSteps(slaveTarget, delta[1], axes_[1])) {
++            motionStatus_ = "Coordinated profile rejected"; return false;
++        }
++        double pathSpeed = speedMmPerSec_ * master->stepsPerMm() / axes_[0].steps;
++        const bool pendulum = move && move->pendulum;
++        if (move) {
++            if (pendulum) {
++                if (move->durationMs < 250 || move->durationMs > 10000) return false;
++                constexpr double pi = 3.14159265358979323846;
++                pathSpeed = pi * 500.0 / move->durationMs;
++            } else {
++                if (move->durationMs || !std::isfinite(move->speedPercent) || move->speedPercent <= 0 || move->speedPercent > 100) return false;
++                pathSpeed = INFINITY;
++            }
++            double minimum = 0, maximum = INFINITY;
++            for (const auto& a : axes_) {
++                minimum = std::max(minimum, double(a.minSpeed) / a.steps);
++                maximum = std::min(maximum, double(a.maxSpeed) / a.steps);
++                if (pendulum) maximum = std::min(maximum, std::sqrt(double(std::min(a.acceleration, a.deceleration)) / (2.0 * a.steps)));
++                else pathSpeed = std::min(pathSpeed, a.maxSpeed * (move->speedPercent / 100.0) / a.steps);
++            }
++            if (maximum < minimum) return false;
++            pathSpeed = std::clamp(pathSpeed, minimum, maximum);
++        }
++        if (!CoordinatedMotionPlanner::plan(axes_, 2, pathSpeed, planned)) {
++            motionStatus_ = "Coordinated profile rejected"; return false;
+         }
+-        const double speed = planned[0].speed / master->stepsPerMm(), slaveSpeed = planned[1].speed / slave->stepsPerMm();
+         MotionProfile profiles[2]{};
+         for (uint8_t i = 0; i < 2; ++i) {
+             const auto& p = planned[i];
+-            profiles[i] = {p.startSpeed, p.acceleration, p.deceleration, p.brakeAcceleration};
++            profiles[i] = {p.startSpeed, p.acceleration, p.deceleration, p.brakeAcceleration, pendulum};
+         }
+         std::snprintf(driverNames_[0], sizeof(driverNames_[0]), "%s", master->name());
+         std::snprintf(driverNames_[1], sizeof(driverNames_[1]), "%s", slave->name());
+         ratio_ = layout->ratio(); offset_ = layout->offsetMm(); stopping_ = false; resyncing_ = false;
+-        const auto first = master->moveAbsoluteMm(target, speed, kinematicsLayer(), &profiles[0]);
+-        if (!first || !first.started) { motionStatus_ = "Master did not start"; return; }
++        const auto first = master->moveAbsoluteMm(target, planned[0].speed / master->stepsPerMm(), kinematicsLayer(), &profiles[0]);
++        if (!first || !first.started) { motionStatus_ = "Master did not start"; return false; }
+         ids_[0] = first.motionId;
+-        const auto second = slave->moveAbsoluteMm(slaveTarget, slaveSpeed, kinematicsLayer(), &profiles[1]);
+-        if (!second || !second.started) { requestStop("Slave did not start"); return; }
++        const auto second = slave->moveAbsoluteMm(slaveTarget, planned[1].speed / slave->stepsPerMm(), kinematicsLayer(), &profiles[1]);
++        if (!second || !second.started) { requestStop("Slave did not start"); return false; }
+         ids_[1] = second.motionId;
+-        motionStatus_ = requested != target || run ? "Moving to common limit" : "Moving";
++        if (move && activeProgram_) activeProgram_->moved(0, t.m + delta[0] / master->stepsPerMm(), *move);
++        return true;
++    }
++
++    // Program execution: the pair exposes one logical linear coordinate.
++    void setProgramName(const char* name) {
++        if (!std::strcmp(programText_, name)) return;
++        std::snprintf(programText_, sizeof(programText_), "%s", name); notifyValuesChanged();
++    }
++
++    void endProgram() {
++        if (activeProgram_) activeProgram_->end();
++        activeProgram_ = nullptr; programSettled_ = false; setProgramName("--");
++    }
++
++    void cancelProgramStarts() {
++        for (uint8_t i = 0; i < childCount(); ++i)
++            if (child(i)->role() == ModuleRole::MotorProgram) static_cast<MotorProgramBase*>(child(i))->cancelStart();
++    }
++
++    void cancelPrograms() {
++        cancelProgramStarts();
++        pendingProgram_ = nullptr; endingProgram_ = false; endProgram(); programLock_.set(false);
++    }
++
++    void stopProgram(const char* reason) {
++        cancelProgramStarts(); pendingProgram_ = nullptr;
++        if (tracking()) { endingProgram_ = true; requestStop(reason); }
++        else { cancelPrograms(); motionStatus_ = reason; }
++    }
++
++    bool programContext(int64_t now, MotorProgramContext& context, Travel& travel) {
++        if (!commonTravel(travel)) return false;
++        if (travel.m < travel.lo - 1e-8 || travel.m > travel.hi + 1e-8) { motionStatus_ = "Move inside common limits first"; return false; }
++        const double resolution = std::min(motorDriver(0)->stepsPerMm(), std::abs(kinematicLayout()->ratio()) * motorDriver(1)->stepsPerMm());
++        if (!std::isfinite(resolution) || resolution <= 0) return false;
++        context.count = 1; context.linear = true; context.nowUs = now; context.requestedUs = requestedUs_;
++        context.axes[0] = {std::clamp(travel.m, travel.lo, travel.hi), resolution, true, travel.lo, travel.hi};
++        return true;
++    }
++
++    void consumeProgramStarts(int64_t now) {
++        MotorProgramBase* next = nullptr; bool conflict = false;
++        for (uint8_t i = 0; i < childCount(); ++i) {
++            if (child(i)->role() != ModuleRole::MotorProgram) continue;
++            auto* program = static_cast<MotorProgramBase*>(child(i));
++            if (!program->takeStart()) continue;
++            conflict = next != nullptr; next = program;
++        }
++        if (!next) return;
++        if (conflict) { motionStatus_ = "Select one program to start"; return; }
++        if (!next->canStart()) { motionStatus_ = next->unavailableMessage(); return; }
++        auto* layer = kinematicsLayer();
++        if (!ready() || !kinematicLayout() || !layer || !motorDriver(0)->linearMotorLayout() || !motorDriver(1)->linearMotorLayout()) {
++            motionStatus_ = "Referenced linear axes required"; return;
++        }
++        // Sibling controllers share layer-level ownership. Require one enabled host.
++        for (uint8_t i = 0; i < layer->childCount(); ++i) {
++            auto* c = layer->child(i);
++            if (c != this && c->role() == ModuleRole::Kinematics && c->effectivelyEnabled()) {
++                motionStatus_ = "Disable other controllers first"; return;
++            }
++        }
++        pendingProgram_ = next; endingProgram_ = false; requestedUs_ = now; programLock_.set(true);
++        if (tracking()) requestStop("Changing program");
++    }
++
++    void tickProgram(int64_t now) {
++        if (!effectivelyEnabled()) return;
++        consumeProgramStarts(now);
++        if (endingProgram_) { if (!tracking()) cancelPrograms(); return; }
++        if (pendingProgram_) {
++            if (tracking()) return;
++            endProgram(); auto* next = pendingProgram_; pendingProgram_ = nullptr;
++            MotorProgramContext context{}; Travel travel{};
++            if (!next->effectivelyEnabled() || !next->canStart() || !programContext(now, context, travel) || !next->begin(context)) {
++                cancelPrograms(); motionStatus_ = "Program initialization rejected"; return;
++            }
++            activeProgram_ = next; stopping_ = false; setProgramName(next->name());
++        }
++        if (!activeProgram_) return;
++        if (activeProgram_->interrupted() || activeProgram_->finished(now)) {
++            const char* reason = activeProgram_->interrupted() ? "Program interrupted" : "Program finished";
++            stopProgram(reason);
++            return;
++        }
++        if (!ready() || !activeProgram_->effectivelyEnabled()) { abortAxes("Program unavailable"); return; }
++        if (tracking()) return;
++        MotorProgramContext context{}; Travel travel{};
++        if (!programContext(now, context, travel)) { cancelPrograms(); return; }
++        if (!programSettled_) {
++            MotorProgramMove move{};
++            switch (activeProgram_->nextMove(0, context, move)) {
++                case ProgramStep::Wait: break;
++                case ProgramStep::Settled: programSettled_ = true; break;
++                case ProgramStep::Move:
++                    if (launchMove(travel, move.target, &move)) break;
++                    [[fallthrough]];
++                case ProgramStep::Fault:
++                default: {
++                    const char* reason = activeProgram_ ? activeProgram_->faultMessage() : "Program launch failed";
++                    if (tracking()) abortAxes(reason); else { cancelPrograms(); motionStatus_ = reason; }
++                    return;
++                }
++            }
++        }
++        motionStatus_ = activeProgram_->programStatus();
+     }
+ 
+     /// Align the slave to the stationary master without changing either reference.
+     void startResync() {
+         monitorMotion();
+-        if (tracking()) return;
++        if (tracking() || activeProgram_ || pendingProgram_) return;
+         auto* layout = kinematicLayout();
+         auto* layer = kinematicsLayer();
+         if (!layout || !ready() || !layer->stationary()) {
+@@ -250,7 +407,7 @@ private:
+ 
+     void updateSpeed() {
+         monitorMotion();
+-        if (!tracking() || stopping_ || resyncing_) return;
++        if (!tracking() || stopping_ || resyncing_ || activeProgram_ || pendingProgram_) return;
+         auto* master = trackedDriver(0);
+         auto* slave = trackedDriver(1);
+         uint32_t speeds[2]{};
+@@ -264,6 +421,7 @@ private:
+     }
+ 
+     void abortAxes(const char* reason) {
++        cancelPrograms();
+         stopping_ = true;
+         motionStatus_ = reason;
+         for (uint8_t i = 0; i < 2; ++i) {
+@@ -277,8 +435,8 @@ private:
+         motionStatus_ = reason;
+         for (uint8_t i = 0; i < 2; ++i) {
+             auto* driver = trackedDriver(i);
+-            if (ids_[i] != InvalidMotionId && driver && driver->isMotionActive(ids_[i]) &&
+-                !driver->stopMotion(ids_[i])) motionStatus_ = "Stop failed - check motors";
++            if (ids_[i] != InvalidMotionId && (!driver || (driver->isMotionActive(ids_[i]) &&
++                !driver->stopMotion(ids_[i])))) { abortAxes("Stop failed - check motors"); return; }
+         }
+     }
+ 
+@@ -287,7 +445,7 @@ private:
+         if (!tracking()) return;
+         auto* layout = kinematicLayout();
+         if (!stopping_ && (!ready() || !layout || layout->ratio() != ratio_ || layout->offsetMm() != offset_ ||
+-            motorDriver(0) != trackedDriver(0) || motorDriver(1) != trackedDriver(1))) requestStop("Motion configuration changed");
++            motorDriver(0) != trackedDriver(0) || motorDriver(1) != trackedDriver(1))) { cancelPrograms(); requestStop("Motion configuration changed"); }
+         if (resyncing_ && !stopping_) {
+             auto* master = trackedDriver(0);
+             if (!master || !master->stationary()) requestStop("Master moved during resync");
+@@ -301,7 +459,7 @@ private:
+             ids_[i] = InvalidMotionId;
+             if (!known || !completion.positionValid || completion.reason == MotionCompletion::Fault ||
+                 completion.reason == MotionCompletion::Aborted) abortAxes("Axis fault or motion lost");
+-            else if (!stopping_ && completion.reason != MotionCompletion::Completed) requestStop("Axis stopped unexpectedly");
++            else if (!stopping_ && completion.reason != MotionCompletion::Completed) { cancelPrograms(); requestStop("Axis stopped unexpectedly"); }
+         }
+         if (!tracking()) {
+             if (!stopping_) {
+@@ -312,7 +470,8 @@ private:
+                         ? layout->slavePositionMm(master->motorLayout()->positionMm()) - slave->motorLayout()->positionMm()
+                         : INFINITY;
+                     motionStatus_ = std::abs(error) <= alignmentToleranceMm_ ? "Resync completed" : "Resync incomplete";
+-                } else motionStatus_ = "Completed";
++                } else if (activeProgram_) activeProgram_->completed(0, static_cast<int64_t>(platform::uptimeUs()));
++                else motionStatus_ = "Completed";
+             }
+             resyncing_ = false;
+         }
+@@ -323,6 +482,7 @@ private:
+     void updateSynchronization() {
+         char target[24] = "--";
+         char error[24] = "--";
++        char travel[48] = "--";
+ 
+         const char* status = "Ready";
+ 
+@@ -351,6 +511,14 @@ private:
+             const auto* master = motorDriver(0);
+             const auto* slave = motorDriver(1);
+ 
++            double lo = 0, hi = 0, slo = 0, shi = 0;
++            if (master->linearMotorLayout() && slave->linearMotorLayout() &&
++                master->getMotionLimitsMm(lo, hi) && slave->getMotionLimitsMm(slo, shi)) {
++                const double a = layout->masterPositionMm(slo), b = layout->masterPositionMm(shi);
++                lo = std::max(lo, std::min(a, b)); hi = std::min(hi, std::max(a, b));
++                if (std::isfinite(a) && std::isfinite(b) && lo < hi)
++                    std::snprintf(travel, sizeof(travel), "%.3f .. %.3f", lo, hi);
++            }
+             const double masterPosition =
+                 master->motorLayout()->positionMm();
+ 
+@@ -378,7 +546,7 @@ private:
+ 
+         if (std::strcmp(targetText_, target) == 0 &&
+             std::strcmp(errorText_, error) == 0 &&
+-            std::strcmp(statusText_, status) == 0)
++            std::strcmp(statusText_, status) == 0 && std::strcmp(commonTravelText_, travel) == 0)
+         {
+             return;
+         }
+@@ -388,6 +556,7 @@ private:
+         std::snprintf(errorText_, sizeof(errorText_), "%s", error);
+ 
+         std::snprintf(statusText_, sizeof(statusText_), "%s", status);
++        std::snprintf(commonTravelText_, sizeof(commonTravelText_), "%s", travel);
+ 
+         notifyValuesChanged();
+     }
+diff --git a/src/motor/kinematics/programs/CrazyProgram.h b/src/motor/kinematics/programs/CrazyProgram.h
+index 8754d30..c06b27f 100644
+--- a/src/motor/kinematics/programs/CrazyProgram.h
++++ b/src/motor/kinematics/programs/CrazyProgram.h
+@@ -3,6 +3,7 @@
+ #include "motor/kinematics/programs/MotorProgramBase.h"
+ #include "motor/util/MotorPlatform.h"
+ #include <algorithm>
++#include <cmath>
+ 
+ namespace mm {
+ 
+@@ -12,9 +13,11 @@ public:
+     void defineControls() override {
+         MotorProgramBase::defineControls();
+         controls_.addControl("crazySpeedPercent", speed_, 10, 100);
+-        controls_.addControl("crazyMinDegrees", minDegrees_, 1, 3600);
++        if (linearHost()) controls_.addControl("crazyMinMm", minMm_, 1, 10000);
++        else controls_.addControl("crazyMinDegrees", minDegrees_, 1, 3600);
+         controls_.setNumberField(controls_.count() - 1);
+-        controls_.addControl("crazyMaxDegrees", maxDegrees_, 1, 3600);
++        if (linearHost()) controls_.addControl("crazyMaxMm", maxMm_, 1, 10000);
++        else controls_.addControl("crazyMaxDegrees", maxDegrees_, 1, 3600);
+         controls_.setNumberField(controls_.count() - 1);
+         controls_.addControl("crazyPauseMs", pauseMs_, 0, 5000);
+         controls_.setNumberField(controls_.count() - 1);
+@@ -22,7 +25,7 @@ public:
+         controls_.setNumberField(controls_.count() - 1);
+     }
+ 
+-    bool canStart() const override { return minDegrees_ <= maxDegrees_; }
++    bool canStart() const override { return linearHost() ? minMm_ <= maxMm_ : minDegrees_ <= maxDegrees_; }
+     const char* unavailableMessage() const override { return "Invalid crazy travel range"; }
+     bool begin(const MotorProgramContext& context) override {
+         if (!canStart() || !context.count || context.count > MotorProgramContext::MaxAxes) return false;
+@@ -34,10 +37,28 @@ public:
+     ProgramStep nextMove(uint8_t i, const MotorProgramContext& context, MotorProgramMove& move) override {
+         if (i >= context.count) return ProgramStep::Fault;
+         if (context.nowUs < nextUs_[i] || !context.axes[i].idle) return ProgramStep::Wait;
+-        const double distance = minDegrees_ + (maxDegrees_ - minDegrees_) * (motorRandom() % 10001) / 10000.0;
+-        const double direction = (motorRandom() & 1u) ? 1.0 : -1.0;
++        double distance = minDegrees_ + (maxDegrees_ - minDegrees_) * (motorRandom() % 10001) / 10000.0;
++        double direction = (motorRandom() & 1u) ? 1.0 : -1.0;
++        if (context.linear) {
++            const auto& axis = context.axes[i];
++            if (!std::isfinite(axis.position) || !std::isfinite(axis.minimum) || !std::isfinite(axis.maximum) ||
++                !std::isfinite(axis.stepsPerUnit) || axis.stepsPerUnit <= 0.0 ||
++                axis.position < axis.minimum || axis.position > axis.maximum) return ProgramStep::Fault;
++            const double left = axis.position - axis.minimum, right = axis.maximum - axis.position;
++            const double minimum = std::max(double(minMm_), 1.0 / axis.stepsPerUnit);
++            // Prefer a direction admitting the configured minimum; shorten only when neither fits.
++            if (left < minimum && right < minimum) direction = right >= left ? 1.0 : -1.0;
++            else if (left < minimum) direction = 1.0;
++            else if (right < minimum) direction = -1.0;
++            const double available = direction > 0 ? right : left;
++            const double high = std::min(double(maxMm_), available);
++            if (high * axis.stepsPerUnit < 0.5) return ProgramStep::Fault;
++            const double low = std::min(minimum, high);
++            distance = low + (high - low) * (motorRandom() % 10001) / 10000.0;
++        }
+         const double percent = 30.0 + (speed_ - 30.0) * (motorRandom() % 10001) / 10000.0;
+         move = {context.axes[i].position + direction * distance, std::min(double(speed_), percent), 0, false};
++        if (context.linear) move.target = std::clamp(move.target, context.axes[i].minimum, context.axes[i].maximum);
+         return ProgramStep::Move;
+     }
+ 
+@@ -51,6 +72,7 @@ public:
+ private:
+     uint8_t speed_ = 80;
+     uint16_t minDegrees_ = 90, maxDegrees_ = 1080, pauseMs_ = 200, durationSec_ = 0;
++    uint16_t minMm_ = 1, maxMm_ = 10;
+     int64_t deadlineUs_ = 0, nextUs_[MotorProgramContext::MaxAxes]{};
+ };
+ 
+diff --git a/src/motor/kinematics/programs/GravityProgram.h b/src/motor/kinematics/programs/GravityProgram.h
+index d06dc60..87ca6b6 100644
+--- a/src/motor/kinematics/programs/GravityProgram.h
++++ b/src/motor/kinematics/programs/GravityProgram.h
+@@ -8,22 +8,30 @@
+ 
+ namespace mm {
+ 
+-/// Scripted pendulum for the hour and minute axes; never moves the dial.
++/// Scripted pendulum for rotary hands or a bounded virtual linear master axis.
+ class GravityProgram : public MotorProgramBase {
+ public:
+     const char* tags() const override { return "⚖️"; }
+     void defineControls() override {
+         MotorProgramBase::defineControls();
+         controls_.addFilePath("gravityScript", gravityScript_.buffer(), gravityScript_.bufferSize(), moonlive::kGravityPick);
+-        controls_.addControl("gravityCenterDeg", gravityCenterDeg_, 0, 359);
+-        controls_.setNumberField(controls_.count() - 1);
+         controls_.addControl("gravityDamping", gravityDamping_, 10, 90);
+-        controls_.addReadOnly("gravityHourSwing", gravitySwingText_[0], sizeof(gravitySwingText_[0]));
+-        controls_.addReadOnly("gravityMinuteSwing", gravitySwingText_[1], sizeof(gravitySwingText_[1]));
+-        controls_.addControl("gravityHourMs", gravityHourMs_, 250, 10000);
+-        controls_.setNumberField(controls_.count() - 1);
+-        controls_.addControl("gravityMinuteMs", gravityMinuteMs_, 250, 10000);
+-        controls_.setNumberField(controls_.count() - 1);
++        if (linearHost()) {
++            controls_.addControl("gravityCenterMm", gravityCenterMm_, -5000, 5000);
++            controls_.setNumberField(controls_.count() - 1);
++            controls_.addControl("gravityHalfMs", gravityHalfMs_, 250, 10000);
++            controls_.setNumberField(controls_.count() - 1);
++            controls_.addReadOnly("gravityMasterSwing", gravitySwingText_[0], sizeof(gravitySwingText_[0]));
++        } else {
++            controls_.addControl("gravityCenterDeg", gravityCenterDeg_, 0, 359);
++            controls_.setNumberField(controls_.count() - 1);
++            controls_.addReadOnly("gravityHourSwing", gravitySwingText_[0], sizeof(gravitySwingText_[0]));
++            controls_.addReadOnly("gravityMinuteSwing", gravitySwingText_[1], sizeof(gravitySwingText_[1]));
++            controls_.addControl("gravityHourMs", gravityHourMs_, 250, 10000);
++            controls_.setNumberField(controls_.count() - 1);
++            controls_.addControl("gravityMinuteMs", gravityMinuteMs_, 250, 10000);
++            controls_.setNumberField(controls_.count() - 1);
++        }
+     }
+ 
+     bool affectsPrepare(const char* name) const override { return name && !std::strcmp(name, "gravityScript"); }
+@@ -70,10 +78,13 @@ public:
+     bool interrupted() const override { return gravityReload_; }
+ 
+     bool begin(const MotorProgramContext& context) override {
+-        if (!canStart() || context.count != WatchtowerLayout::Count) return false;
+-        for (uint8_t i = 0; i < 2; ++i) {
++        if (!canStart() || context.count != (context.linear ? 1 : WatchtowerLayout::Count)) return false;
++        linear_ = context.linear;
++        gravitySettled_[1] = linear_;
++        if (linear_ && (gravityCenterMm_ < context.axes[0].minimum || gravityCenterMm_ > context.axes[0].maximum)) return false;
++        for (uint8_t i = 0; i < (linear_ ? 1 : 2); ++i) {
+             if (!context.axes[i].idle) return false;
+-            gravityCenter_[i] = WatchtowerLayout::nearestPosition(context.axes[i].position, gravityCenterDeg_);
++            gravityCenter_[i] = linear_ ? double(gravityCenterMm_) : WatchtowerLayout::nearestPosition(context.axes[i].position, gravityCenterDeg_);
+             gravitySwings_[i] = 0;
+             gravitySettled_[i] = false;
+             std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "--");
+@@ -90,8 +101,9 @@ public:
+         const double current = context.axes[i].position;
+         const double offset = current - gravityCenter_[i];
+         const double stepsPerDegree = context.axes[i].stepsPerUnit;
++        const double limit = linear_ ? 10000.0 : 180.0;
+         if (!std::isfinite(offset) || !std::isfinite(stepsPerDegree) || stepsPerDegree <= 0.0 ||
+-            std::abs(offset) > 180.0 + 0.5 / stepsPerDegree) return ProgramStep::Fault;
++            std::abs(offset) > limit + 0.5 / stepsPerDegree) return ProgramStep::Fault;
+         if (std::abs(offset) * stepsPerDegree <= 0.5 + 1e-8) {
+             gravitySettled_[i] = true;
+             std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "Settled");
+@@ -99,16 +111,18 @@ public:
+             return ProgramStep::Settled;
+         }
+         if (gravitySwings_[i] >= 64) return ProgramStep::Fault;
+-        const int32_t displacement = static_cast<int32_t>(std::lround(std::clamp(offset, -180.0, 180.0) * 100.0));
++        const int32_t displacement = static_cast<int32_t>(std::lround(std::clamp(offset, -limit, limit) * 100.0));
+         int32_t next = 0, duration = 0;
+         if (!moonlive::motorSwing(gravityScript_.engine(), i, displacement, gravityDamping_,
+-                                 gravityHourMs_, gravityMinuteMs_, gravitySwings_[i], next, duration)) return ProgramStep::Fault;
++                                 linear_ ? gravityHalfMs_ : gravityHourMs_, linear_ ? gravityHalfMs_ : gravityMinuteMs_, gravitySwings_[i], next, duration, linear_)) return ProgramStep::Fault;
+         double target = gravityCenter_[i] + next / 100.0;
++        if (linear_) target = std::clamp(target, context.axes[i].minimum, context.axes[i].maximum);
+         const double roundedOffset = offset + std::round((target - current) * stepsPerDegree) / stepsPerDegree;
+         if (next != 0 && (std::abs(roundedOffset) >= std::abs(offset) - 1e-8 ||
+             std::abs(target - current) * stepsPerDegree < 0.5)) {
+             target = gravityCenter_[i];
+-            duration = moonlive::motorSwingHalfPeriod(displacement, i == 0 ? gravityHourMs_ : gravityMinuteMs_, true);
++            duration = linear_ ? std::max<int32_t>(250, gravityHalfMs_ / 2) :
++                moonlive::motorSwingHalfPeriod(displacement, i == 0 ? gravityHourMs_ : gravityMinuteMs_, true);
+         }
+         startOffset_[i] = offset;
+         move = {target, 0.0, static_cast<uint32_t>(duration), true};
+@@ -117,8 +131,8 @@ public:
+ 
+     void moved(uint8_t i, double target, const MotorProgramMove& move) override {
+         if (i >= 2) return;
+-        std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "%u%%: %+.2f -> %+.2f deg, %.2fs",
+-                      unsigned(gravityDamping_), startOffset_[i], target - gravityCenter_[i], move.durationMs / 1000.0);
++        std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "%u%%: %+.2f -> %+.2f %s, %.2fs",
++                      unsigned(gravityDamping_), startOffset_[i], target - gravityCenter_[i], linear_ ? "mm" : "deg", move.durationMs / 1000.0);
+         ++gravitySwings_[i];
+         notifyValuesChanged();
+     }
+@@ -144,6 +158,9 @@ private:
+     moonlive::MoonLiveScript gravityScript_;
+     char gravityPreparedName_[moonlive::kMaxScriptName + 1]{};
+     uint16_t gravityCenterDeg_ = 180, gravityHourMs_ = 1800, gravityMinuteMs_ = 2400;
++    int16_t gravityCenterMm_ = 0;
++    uint16_t gravityHalfMs_ = 1800;
++    bool linear_ = false;
+     uint8_t gravityDamping_ = 72;
+     double gravityCenter_[2]{}, startOffset_[2]{};
+     char gravitySwingText_[2][64] = {"--", "--"};
+diff --git a/src/motor/kinematics/programs/MotorProgramBase.h b/src/motor/kinematics/programs/MotorProgramBase.h
+index 57b2344..007c0a9 100644
+--- a/src/motor/kinematics/programs/MotorProgramBase.h
++++ b/src/motor/kinematics/programs/MotorProgramBase.h
+@@ -9,9 +9,10 @@ namespace mm {
+ // Snapshot only: programs never receive motor/service pointers or motion IDs.
+ struct MotorProgramContext {
+     static constexpr uint8_t MaxAxes = 3;
+-    struct Axis { double position = 0.0, stepsPerUnit = 0.0; bool idle = false; };
++    struct Axis { double position = 0.0, stepsPerUnit = 0.0; bool idle = false; double minimum = 0.0, maximum = 0.0; };
+     Axis axes[MaxAxes]{};
+     uint8_t count = 0;
++    bool linear = false; // one bounded virtual master axis, otherwise independent rotary axes
+     int64_t nowUs = 0, requestedUs = 0;
+ };
+ 
+@@ -37,6 +38,10 @@ public:
+     void onEnabled(bool enabled) override { if (!enabled) cancelStart(); }
+     void release() override { cancelStart(); MoonModule::release(); }
+ 
++    bool linearHost() const {
++        return parent() && !std::strcmp(parent()->typeName(), "MasterSlave");
++    }
++
+     bool takeStart() { const bool requested = startRequested_; startRequested_ = false; return requested && effectivelyEnabled(); }
+     void cancelStart() { startRequested_ = false; }
+     virtual bool canStart() const = 0;
+@@ -47,7 +52,7 @@ public:
+     virtual ProgramStep nextMove(uint8_t axis, const MotorProgramContext& context, MotorProgramMove& move) = 0;
+     virtual void moved(uint8_t /*axis*/, double /*target*/, const MotorProgramMove& /*move*/) {}
+     virtual void completed(uint8_t /*axis*/, int64_t /*nowUs*/) {}
+-    // Natural completion requests normal clock tracking (or stop if unsynchronized).
++    // Natural completion returns to the host default (clock tracking or stopped).
+     // All axes settling does not itself finish a program: Gravity holds its pose.
+     virtual bool finished(int64_t /*nowUs*/) const { return false; }
+     virtual bool interrupted() const { return false; }
+diff --git a/src/motor/moonlive/MoonLiveMotorSwing.h b/src/motor/moonlive/MoonLiveMotorSwing.h
+index 0e84e4f..70717ed 100644
+--- a/src/motor/moonlive/MoonLiveMotorSwing.h
++++ b/src/motor/moonlive/MoonLiveMotorSwing.h
+@@ -9,7 +9,7 @@
+ namespace mm::moonlive {
+ 
+ // A script supplies a bounded turning point and a desired half-period, not motor commands.
+-// Signed centidegrees avoid fixed-point ambiguity across native compiler targets.
++// Signed hundredths of the physical unit (degrees or mm) avoid fixed-point ambiguity.
+ inline constexpr const char* kGravityTemplate = R"ML(class Gravity {
+     int nextAngle() {
+         return dampedAngle;
+@@ -66,17 +66,20 @@ inline int32_t motorSwingHalfPeriod(int32_t displacement, uint16_t baseMs, bool
+ 
+ inline bool motorSwing(MoonLive& engine, uint8_t axis, int32_t displacement, uint8_t damping,
+                        uint16_t hourHalfMs, uint16_t minuteHalfMs, uint8_t swingIndex,
+-                       int32_t& next, int32_t& durationMs) {
+-    if (!motorSwingReady(engine) || axis > 1 || displacement < -18000 || displacement > 18000 ||
++                       int32_t& next, int32_t& durationMs, bool linear = false) {
++    const int32_t limit = linear ? 1000000 : 18000;
++    if (!motorSwingReady(engine) || axis > 1 || displacement < -limit || displacement > limit ||
+         damping < 10 || damping > 90) return false;
+-    const int32_t damped = std::abs(displacement) <= 50 ? 0 : -(displacement * damping) / 100;
+-    const int32_t period = motorSwingHalfPeriod(displacement, axis == 0 ? hourHalfMs : minuteHalfMs, damped == 0);
++    const int32_t damped = std::abs(displacement) <= (linear ? 1 : 50) ? 0 : -(displacement * damping) / 100;
++    const uint16_t base = axis == 0 ? hourHalfMs : minuteHalfMs;
++    const int32_t period = linear ? std::clamp<int32_t>(damped == 0 ? base / 2 : base, 250, 10000) :
++        motorSwingHalfPeriod(displacement, base, damped == 0);
+     const int32_t values[] = {axis, displacement, damping, hourHalfMs, minuteHalfMs, swingIndex, damped, period};
+     for (uint8_t i = 0; i < 8; ++i) engine.writeSlot(kCtrlBytes + i * 4, values[i]);
+     constexpr int32_t invalid = std::numeric_limits<int32_t>::min();
+     next = signedArg(engine.runValue("nextAngle", RetType::Int, static_cast<uint32_t>(invalid)));
+     durationMs = signedArg(engine.runValue("swingMs", RetType::Int, static_cast<uint32_t>(invalid)));
+-    if (durationMs < 250 || durationMs > 10000 || next < -18000 || next > 18000) return false;
++    if (durationMs < 250 || durationMs > 10000 || next < -limit || next > limit) return false;
+     // Gravity's contract: each nonzero turning point crosses the bottom and loses amplitude.
+     return next == 0 || (std::abs(next) < std::abs(displacement) && ((next < 0) != (displacement < 0)));
+ }
+diff --git a/src/tests/motor_integration_smoke.cpp b/src/tests/motor_integration_smoke.cpp
+index f251cae..9f50fae 100644
+--- a/src/tests/motor_integration_smoke.cpp
++++ b/src/tests/motor_integration_smoke.cpp
+@@ -392,6 +392,80 @@ int main() {
+     ok(s,"MS","jogReverse","{\"value\":true}"); waitIdle(s,service); step(s,5);
+     assert(std::abs(x->linearMotorLayout()->positionMm())<0.01 && std::abs(y->linearMotorLayout()->positionMm())<0.01);
+     pass("MasterSlave coordinated forward/reverse with opposite directions");
++    // Same child types, but a single bounded master coordinate and a signed affine slave.
++    auto* ms = s.firstByName("MS");
++    doc(s,R"({"MotorLayout":{"Coupling":{"ratio":"-2","offsetMm":"5"}},"Kinematics":{"Pair":{"MS":{"LinearCrazy":{"type":"CrazyProgram","crazyMinMm":5,"crazyMaxMm":15,"crazyPauseMs":5000},"LinearGravity":{"type":"GravityProgram","gravityScript":"Gravity.mls","gravityCenterMm":25,"gravityDamping":72,"gravityHalfMs":1800}}}}})"); step(s,5);
++    auto* lg = s.firstByName("LinearGravity");
++    int32_t savedValue = 0;
++    assert(s.getControlWide("LinearCrazy","crazyMinMm",savedValue) && savedValue==5);
++    assert(s.getControlWide("LinearGravity","gravityCenterMm",savedValue) && savedValue==25);
++    assert(!s.getControlWide("LinearCrazy","crazyMinDegrees",savedValue));
++    assert(!s.getControlWide("LinearGravity","gravityCenterDeg",savedValue));
++    assert(!service->anyMotionActive() && !MotorProgramLock::held());
++    ok(s,"MS","resync",R"({"value":true})"); waitIdle(s,service); step(s,2);
++    assert(std::abs(y->linearMotorLayout()->position()-5)<.01);
++    auto checkPair = [&]() {
++        double m = x->linearMotorLayout()->position(), v = y->linearMotorLayout()->position();
++        assert(std::abs(v-(-2*m+5))<.1);
++        assert(m>=-22.5 && m<=27.5 && v>=-50 && v<=50);
++    };
++    ok(s,"MS","targetPositionMm",R"({"value":-10})"); ok(s,"MS","cue",R"({"value":true})"); waitIdle(s,service); step(s,2); checkPair();
++    ok(s,"LinearGravity","gravityCenterMm",R"({"value":40})"); before=moves;
++    ok(s,"LinearGravity","start",R"({"value":true})"); step(s,3);
++    assert(moves==before && !MotorProgramLock::held() && !service->anyMotionActive());
++    ok(s,"LinearGravity","gravityCenterMm",R"({"value":25})");
++    unsigned harmonicBefore=pendulumMoves;
++    ok(s,"LinearGravity","start",R"({"value":true})"); step(s);
++    assert(service->anyMotionActive() && pendulumMoves==harmonicBefore+2);
++    assert(!std::strcmp(text(ms,"activeProgram"),"LinearGravity"));
++    // First overshoot crosses the equilibrium but must stop at the slave-derived common limit.
++    MotorStatus mx{}, sy{};
++    assert(x->getMotorStatus(mx) && y->getMotorStatus(sy));
++    const double firstTarget = x->linearMotorLayout()->position() + (double(mx.targetPosition) - mx.position) / x->stepsPerMm();
++    const double slaveTarget = y->linearMotorLayout()->position() + (double(sy.targetPosition) - sy.position) / y->stepsPerMm();
++    assert(firstTarget>27 && firstTarget<27.5 && slaveTarget>=-50 && std::abs(slaveTarget-(-2*firstTarget+5))<.01);
++    ok(s,"LinearGravity","gravityDamping",R"({"value":25})");
++    for (unsigned j=0;j<10000 && std::strcmp(text(ms,"status"),"Gravity: settled");++j) {
++        step(s);
++        if (!service->anyMotionActive()) checkPair();
++    }
++    if (std::strcmp(text(ms,"status"),"Gravity: settled")) std::fprintf(stderr,"linear Gravity: %s, %s, positions %.6f %.6f\n",text(ms,"status"),text(lg,"gravityMasterSwing"),x->linearMotorLayout()->position(),y->linearMotorLayout()->position());
++    assert(!std::strcmp(text(ms,"status"),"Gravity: settled"));
++    assert(std::abs(x->linearMotorLayout()->position()-25)<.01 && std::abs(y->linearMotorLayout()->position()+45)<.02);
++    assert(MotorProgramLock::held() && !service->anyMotionActive());
++    assert(s.setControl("LinearGravity","gravityCenterMm",R"({"value":0})")==R::ReadOnly);
++    before=moves; ok(s,"MS","jogForward",R"({"value":true})"); step(s,3); assert(moves==before);
++    pass("linear Gravity shared range, negative ratio and offset, harmonic pair, live damping and settled lock");
++    ok(s,"LinearCrazy","start",R"({"value":true})"); step(s); assert(service->anyMotionActive());
++    waitIdle(s,service); step(s); checkPair(); assert(MotorProgramLock::held());
++    assert(s.setControl("LinearCrazy","crazyPauseMs",R"({"value":0})")==R::ReadOnly);
++    ok(s,"Pair","stop",R"({"value":true})"); step(s,3); before=moves; step(s,400);
++    assert(moves==before && !MotorProgramLock::held() && !service->anyMotionActive());
++    pass("linear Crazy starts from settled Gravity, bounded target, paused lock and layer stop");
++    ok(s,"LinearCrazy","crazyDurationSec",R"({"value":2})");
++    ok(s,"LinearCrazy","start",R"({"value":true})"); step(s,250); checkPair();
++    assert(!MotorProgramLock::held() && !service->anyMotionActive() && !std::strcmp(text(ms,"activeProgram"),"--"));
++    pass("linear Crazy duration stops rather than returning to a clock mode");
++    // Positive ratio, offset, and a direct active-to-active program handoff.
++    doc(s,R"({"MotorLayout":{"Coupling":{"ratio":"1","offsetMm":"3"}}})"); step(s,5);
++    ok(s,"MS","resync",R"({"value":true})"); waitIdle(s,service); step(s,2);
++    assert(std::abs(y->linearMotorLayout()->position()-x->linearMotorLayout()->position()-3)<.01);
++    ok(s,"LinearGravity","gravityCenterMm",R"({"value":0})");
++    ok(s,"LinearCrazy","crazyDurationSec",R"({"value":0})");
++    ok(s,"LinearCrazy","crazyMaxMm",R"({"value":20})"); ok(s,"LinearCrazy","crazyMinMm",R"({"value":20})");
++    ok(s,"LinearCrazy","crazySpeedPercent",R"({"value":20})");
++    ok(s,"LinearCrazy","start",R"({"value":true})"); step(s,2); assert(service->anyMotionActive());
++    ok(s,"LinearGravity","start",R"({"value":true})");
++    for (unsigned j=0;j<100 && std::strcmp(text(ms,"activeProgram"),"LinearGravity");++j) step(s);
++    assert(!std::strcmp(text(ms,"activeProgram"),"LinearGravity") && MotorProgramLock::held());
++    ok(s,"MS","stop",R"({"value":true})"); waitIdle(s,service); step(s,3); before=moves; step(s,200);
++    assert(!MotorProgramLock::held() && !service->anyMotionActive() && moves==before);
++    assert(std::abs(y->linearMotorLayout()->position()-x->linearMotorLayout()->position()-3)<.1);
++    pass("positive ratio and offset, active program handoff and explicit stop without restart");
++    // Restore the original geometry and references for subsequent limit/homing tests.
++    doc(s,R"({"Kinematics":{"Pair":{"MS":{"LinearCrazy":null,"LinearGravity":null}}},"MotorLayout":{"Coupling":{"ratio":"-1","offsetMm":"0"}}})"); step(s,5);
++    ok(s,"MS","resync",R"({"value":true})"); waitIdle(s,service); step(s,2);
++    ok(s,"MS","targetPositionMm",R"({"value":0})"); ok(s,"MS","cue",R"({"value":true})"); waitIdle(s,service); step(s,2);
+     // Abort a new movement, require invalid references and do not resume automatically.
+     ok(s,"MS","jogForward","{\"value\":true}"); step(s,1); assert(service->anyMotionActive());
+     ok(s,"MS","abort","{\"value\":true}"); step(s,5); assert(!service->anyMotionActive() && !x->referenced() && !y->referenced());
+@@ -463,6 +537,12 @@ int main() {
+     ok(s,"MS","jogForward",R"({"value":true})"); step(s,2); assert(service->anyMotionActive()); trigger(12,true); step(s,5);
+     assert(!service->anyMotionActive() && !x->referenced() && !y->referenced());
+     pass("claimed-axis homing refused and limit hit aborts coordinated peer");
++    trigger(12,false); ref(x); ref(y);
++    doc(s,R"({"Kinematics":{"Pair":{"MS":{"LimitGravity":{"type":"GravityProgram","gravityScript":"Gravity.mls","gravityCenterMm":10}}}}})"); step(s,4);
++    ok(s,"LimitGravity","start",R"({"value":true})"); step(s,2); assert(service->anyMotionActive() && MotorProgramLock::held());
++    trigger(12,true); step(s,6); before=moves; step(s,20);
++    assert(!service->anyMotionActive() && !MotorProgramLock::held() && !x->referenced() && !y->referenced() && moves==before);
++    pass("physical limit hit during linear Gravity aborts peer and cancels program");
+     // Restricted rotary uses end switches, not its stored index assignment.
+     ok(s,"Dial","continuousRotation",R"({"value":false})"); step(s,3);
+     ok(s,"Dial","minEndSwitchPin",R"({"value":16})"); step(s,3);
+diff --git a/src/tests/watchtower_ui_smoke.py b/src/tests/watchtower_ui_smoke.py
+index be12fd6..5039f2d 100644
+--- a/src/tests/watchtower_ui_smoke.py
++++ b/src/tests/watchtower_ui_smoke.py
+@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as tmp:
+         mountTree(root) {
+             availableTypes = [
+                 {name:"Kinematics", acceptsChildRoles:"kinematicslayer"}, {name:"KinLayer", acceptsChildRoles:"kinematics"},
+-                {name:"Watchtower", acceptsChildRoles:"motorprogram"}, {name:"CrazyProgram", role:"motorprogram"}, {name:"GravityProgram", role:"motorprogram"},
++                {name:"Watchtower", acceptsChildRoles:"motorprogram"}, {name:"MasterSlave", acceptsChildRoles:"motorprogram"}, {name:"CrazyProgram", role:"motorprogram"}, {name:"GravityProgram", role:"motorprogram"},
+             ];
+             state = {modules: [root]}; selectedModule = root.name; selectedTabs = {}; renderCards();
+         },
+@@ -164,6 +164,37 @@ with tempfile.TemporaryDirectory() as tmp:
+         page.locator('.tab[data-tab-mid=Gravity]').click()
+         assert page.locator('.card[data-module=Gravity] .control-fileedit').is_visible()
+         print('PASS: explicit start addresses the selected child; script disclosure survives nested tab changes')
++        # MasterSlave uses the same program tabs, but the controls use millimetres.
++        def field(name, value, minimum, maximum, typ='uint16'):
++            return dict(name=name,type=typ,value=value,min=minimum,max=maximum,numberField=True)
++        linear_crazy=dict(crazy,name='LinearCrazy',controls=[start]+pick(['crazySpeedPercent','crazyPauseMs','crazyDurationSec'])+[field('crazyMinMm',1,1,10000),field('crazyMaxMm',10,1,10000)])
++        linear_gravity=dict(gravity_program,name='LinearGravity',controls=[start]+pick(['gravityScript','gravityDamping'])+[field('gravityCenterMm',0,-5000,5000,'int16'),field('gravityHalfMs',1800,250,10000),dict(name='gravityMasterSwing',type='display',value='--')])
++        master_controls=[dict(name='status',type='display',value='Ready'),dict(name='activeProgram',type='display',value='--'),dict(name='commonTravelMm',type='display',value='-22.497 .. 27.497')]
++        master_controls += [field('speedMmPerSec',5,1,255),field('distanceMm',10,1,5000),field('targetPositionMm',0,-5000,5000,'int16'),field('resyncSpeedMmPerSec',1,1,255,'int16')]
++        master_controls += [dict(name=name,type='button',value=0) for name in ('jogForward','jogReverse','cue','runForward','runReverse','resync','stop','abort')]
++        master_controls += [dict(name=name,type='display',value='0.000') for name in ('slaveTargetMm','syncErrorMm')]
++        ms=dict(name='PairController',type='MasterSlave',role='kinematics',enabled=True,controls=master_controls,children=[linear_crazy,linear_gravity])
++        pair=dict(layer,name='Pair',children=[ms]); root=dict(root,children=[pair])
++        page.evaluate('(m)=>uiSmoke.mountTree(m)',root)
++        card=page.locator('.card[data-module=PairController]')
++        assert card.locator(':scope > .control-row[data-key=commonTravelMm]').is_visible()
++        assert card.locator(':scope > .control-row[data-key=stop] button').is_visible()
++        assert card.locator(':scope > .control-row[data-key=abort] button').is_visible()
++        manual=card.locator(':scope > details[data-control-section=movement]')
++        assert not manual.evaluate('(e)=>e.open')
++        manual.locator('summary').click(); assert manual.locator('[data-key=cue] button').is_visible()
++        writes=page.evaluate('apiWrites.length')
++        page.locator('.tab[data-tab-mid=LinearGravity]').click()
++        gcard=page.locator('.card[data-module=LinearGravity]')
++        gcard.locator('details[data-control-section=gravity] summary').click()
++        assert gcard.locator('[data-key=gravityCenterMm] input').is_visible()
++        assert gcard.locator('[data-key=gravityCenterDeg]').count()==0
++        assert card.locator(':scope > .control-row[data-key=stop] button').is_visible()
++        assert gcard.locator('.control-fileedit').is_hidden()
++        assert page.evaluate('apiWrites.length')==writes
++        gcard.locator('[data-key=start] button').click()
++        page.wait_for_function('apiWrites.some(w=>w.path==="/api/control" && JSON.parse(w.body).control==="start" && JSON.parse(w.body).module==="LinearGravity")')
++        print('PASS: MasterSlave tabs, common range, collapsed manual controls and linear Gravity start dispatch')
+         print('Page errors:',errors)
+         assert not errors,errors
+         browser.close()
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 4c51485..61abc81 100755
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1854,23 +1854,30 @@ const CONTROL_SECTIONS = {
+         main: ["clock", "status", "activeProgram", "normal", "crazy", "gravity", "stop", "abort"],
+         sections: [
+             { id: "time", title: "Time synchronization", names: ["hours", "minutes", "syncTime"] },
+-            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyPauseMs", "crazyDurationSec"] },
++            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyMinMm", "crazyMaxMm", "crazyPauseMs", "crazyDurationSec"] },
+             { id: "gravity", title: "Gravity settings", names: ["gravityCenterDeg", "gravityDamping", "gravityHourMs", "gravityMinuteMs", "gravityScript"] },
+             { id: "return", title: "Return and alignment", names: ["returnSpeedPercent"] },
+-            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing"] },
++            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing", "gravityMasterSwing"] },
++        ],
++    },
++    MasterSlave: {
++        main: ["status", "activeProgram", "commonTravelMm", "stop", "abort"],
++        sections: [
++            { id: "movement", title: "Manual movement", names: ["speedMmPerSec", "distanceMm", "targetPositionMm", "jogForward", "jogReverse", "cue", "runForward", "runReverse"] },
++            { id: "resync", title: "Synchronization", names: ["resyncSpeedMmPerSec", "resync", "slaveTargetMm", "syncErrorMm"] },
+         ],
+     },
+     CrazyProgram: {
+         main: ["start"],
+         sections: [
+-            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyPauseMs", "crazyDurationSec"] },
++            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyMinMm", "crazyMaxMm", "crazyPauseMs", "crazyDurationSec"] },
+         ],
+     },
+     GravityProgram: {
+         main: ["start", "gravityDamping", "gravityScript"],
+         sections: [
+-            { id: "gravity", title: "Gravity settings", names: ["gravityCenterDeg", "gravityHourMs", "gravityMinuteMs"] },
+-            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing"] },
++            { id: "gravity", title: "Gravity settings", names: ["gravityCenterDeg", "gravityHourMs", "gravityMinuteMs", "gravityCenterMm", "gravityHalfMs"] },
++            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing", "gravityMasterSwing"] },
+         ],
+     },
+ };

@@ -1,0 +1,15 @@
+class Sweep {
+    int nextDelta() {
+        if (moveIndex >= 6) { return 0; }
+        int distance = 3000;
+        if (linear == 1) { distance = 300; }
+        if (mod(moveIndex + axis, 2) == 0) {
+            if (maxDelta >= distance) { return distance; }
+            return max(-distance, minDelta);
+        }
+        if (minDelta <= -distance) { return -distance; }
+        return min(distance, maxDelta);
+    }
+    int moveSpeed() { return 20; }
+    int moveMs() { return 0; }
+}

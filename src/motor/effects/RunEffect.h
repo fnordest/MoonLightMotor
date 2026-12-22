@@ -23,8 +23,10 @@ public:
         controls_.addSelect("direction", direction_, kDirectionOptions, kDirectionCount);
 
         controls_.addButton("start");
+        controls_.setLive(controls_.count() - 1);
 
         controls_.addButton("stop");
+        controls_.setLive(controls_.count() - 1);
 
         controls_.addReadOnly("status", statusText_, sizeof(statusText_));
     }

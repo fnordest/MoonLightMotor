@@ -1,7 +1,9 @@
 // Native test of the actual framework and motor logic; the platform and motor backend are simulated.
 #include "motor/MotorModuleTypes.h"
 #include "core/module/StateDocument.h"
+#include "core/util/JsonSink.h"
 #include "core/services/Services.h"
+#include "core/system/ControlModule.h"
 #include "platform/platform_net.h"
 #include <cassert>
 #include <cstdlib>
@@ -13,7 +15,7 @@
 
 namespace {
 uint64_t nowUs = 1000000;
-std::string scriptText;
+std::string scriptText, motionScriptText;
 bool executableMemory = true;
 unsigned allocations = 0, dirtyCalls = 0, moves = 0, posMoves = 0, negMoves = 0;
 uint32_t lastDirLevel = 0;
@@ -71,13 +73,17 @@ void writeExec(void* p, const void* src, size_t len) {
     assert(mprotect(p, len, PROT_READ | PROT_EXEC) == 0);
 }
 bool fsMkdir(const char*) { return true; }
+void fsList(const char*, FsListCb, void*) {}
 int64_t fsSize(const char* path) {
-    return std::strcmp(path, "/moonlive/Gravity.mls") == 0 ? static_cast<int64_t>(scriptText.size()) : -1;
+    if (!std::strcmp(path, "/moonlive/Gravity.mls")) return static_cast<int64_t>(scriptText.size());
+    if (!std::strcmp(path, "/moonlive/Sweep.mls")) return static_cast<int64_t>(motionScriptText.size());
+    return -1;
 }
 int fsRead(const char* path, char* buf, size_t maxLen) {
     if (fsSize(path) < 0 || !maxLen) return -1;
-    const size_t n = std::min(maxLen - 1, scriptText.size());
-    std::memcpy(buf, scriptText.data(), n); buf[n] = '\0'; return static_cast<int>(n);
+    const auto& source = !std::strcmp(path, "/moonlive/Sweep.mls") ? motionScriptText : scriptText;
+    const size_t n = std::min(maxLen - 1, source.size());
+    std::memcpy(buf, source.data(), n); buf[n] = '\0'; return static_cast<int>(n);
 }
 bool fsWriteAtomic(const char*, const char*, size_t) { return false; }
 bool fsRemove(const char*) { return false; }
@@ -109,14 +115,39 @@ static const char* text(MoonModule* m, const char* name) { for (uint8_t i=0;i<m-
 static void waitIdle(Scheduler& s,MotorService* service) { for (unsigned i=0;i<20000 && service->anyMotionActive();++i) step(s); assert(!service->anyMotionActive()); }
 int main() {
     registerMotorModuleTypes(); ModuleFactory::registerType<Services>("Services");
+    ModuleFactory::registerType<ControlModule>("ControlModule");
     Scheduler s;
     auto* services=make("Services","Services"); auto* service=static_cast<MotorService*>(make("MotorService","MotorService"));
     assert(services->addChild(service)); service->markWiredByCode(); assert(s.addModule(services));
     for (const char* n:{"MotorLayout","MotorDrivers","MotorEffects","Kinematics"}) assert(s.addModule(make(n,n)));
+    auto* control = static_cast<ControlModule*>(make("ControlModule", "Control"));
+    assert(s.addModule(control));
     s.setup(); MoonModule::setDirtyHook([]() noexcept {++dirtyCalls;});
     doc(s,R"({"Services":{"ExtraMotor":{"type":"MotorService"}}})"); step(s,2); assert(MotorService::instance()==service);
     doc(s,R"({"Services":{"ExtraMotor":null}})"); step(s,2); assert(MotorService::instance()==service);
     pass("non-wired service cannot replace the boot singleton");
+    // All motor command descriptors are live, and the HTTP metadata opts in only live buttons.
+    unsigned buttonCount = 0, confirmedCount = 0;
+    for (const char* type : {"MotorDriver", "McpwmMotorDriver", "JogEffect", "RunEffect", "KinLayer", "MasterSlave",
+                             "Watchtower", "CrazyProgram", "GravityProgram", "ScriptProgram"}) {
+        auto* module = make(type, "LiveProbe"); module->defineControls();
+        for (uint8_t i = 0; i < module->controls().count(); ++i) {
+            const auto& c = module->controls()[i];
+            if (c.type != ControlType::Button) continue;
+            ++buttonCount; if (c.aux) ++confirmedCount;
+            assert(c.live && !isPersistable(c));
+            char json[128]{}; JsonSink sink(json, sizeof(json)); writeControlMetadata(sink, c);
+            assert(std::strstr(json, "\"live\":true"));
+            assert(bool(std::strstr(json, "\"confirm\":true")) == bool(c.aux));
+        }
+        delete module;
+    }
+    assert(buttonCount == 35 && confirmedCount == 8);
+    ControlList plain; plain.addButton("notLive");
+    char metadata[128]{}; JsonSink metaSink(metadata, sizeof(metadata)); writeControlMetadata(metaSink, plain[0]);
+    assert(!std::strstr(metadata, "\"live\""));
+    pass("all 35 motor button instances live, confirmation metadata unchanged, nonlive buttons not opted in");
+
     doc(s,R"({"MotorLayout":{"Hour":{"type":"RotaryLayout"},"Minute":{"type":"RotaryLayout"},"Dial":{"type":"RotaryLayout"},"Clock":{"type":"ClockLayout"}},"MotorDrivers":{"H":{"type":"MotorDriver","layout":"Hour","stepPin":1,"dirPin":2},"M":{"type":"McpwmMotorDriver","layout":"Minute","stepPin":3,"dirPin":4},"D":{"type":"MotorDriver","layout":"Dial","stepPin":5,"dirPin":6}}})");
     step(s,5); auto* h=static_cast<MotorDriverBase*>(s.firstByName("H")); auto* m=static_cast<MotorDriverBase*>(s.firstByName("M")); auto* d=static_cast<MotorDriverBase*>(s.firstByName("D"));
     assert(h->ready()&&m->ready()&&d->ready()); assert(allocations==3); pass("factory, root roles, mixed backend registration");
@@ -186,13 +217,45 @@ int main() {
     MotorStatus status{}; assert(h->getMotorStatus(status)); assert(status.position==0); assert(std::abs(h->rotaryMotorLayout()->position()-120000)<0.2);
     MotionCompletionMm completion{}; assert(h->getMotionCompletion(big.motionId,completion)); pass("idle rebase preserves physical angle and motion completion");
     // Return near zero without unwinding the previous large travel; controller uses equivalent angles.
-    doc(s,R"({"Kinematics":{"ClockLayer":{"type":"KinLayer","layoutName":"Clock","masterDriverName":"H2","slaveDriverName":"M","thirdDriverName":"D","Tower":{"type":"Watchtower","crazyDurationSec":2}}}})"); step(s,100);
-    auto* layer=static_cast<KinematicsLayer*>(s.firstByName("ClockLayer")); auto* tower=s.firstByName("Tower");
+    doc(s,R"({"Kinematics":{"ClockLayer":{"type":"KinLayer","layoutName":"Clock","masterDriverName":"H2","slaveDriverName":"M","thirdDriverName":"D","Tower":{"type":"Watchtower","Crazy":{"type":"CrazyProgram","crazyDurationSec":2},"Gravity":{"type":"GravityProgram"}}}}})"); step(s,100);
+    auto* layer=static_cast<KinematicsLayer*>(s.firstByName("ClockLayer")); auto* tower=s.firstByName("Tower"); auto* gravity=s.firstByName("Gravity"); auto* crazy=s.firstByName("Crazy");
+    assert(gravity && crazy && gravity->parent()==tower && crazy->parent()==tower);
+    assert(gravity->role()==ModuleRole::MotorProgram && tower->acceptsRole(gravity->role()));
+    assert(!service->anyMotionActive() && !MotorProgramLock::held());
+    // Adding/enabling a program and loading its state never requests a movement.
+    ok(s,"Crazy","enabled",R"({"value":false})"); step(s,5);
+    ok(s,"Crazy","enabled",R"({"value":true})"); step(s,5);
+    assert(!service->anyMotionActive() && !MotorProgramLock::held());
+    ok(s,"Crazy","start",R"({"value":true})");
+    ok(s,"Tower","stop",R"({"value":true})"); step(s,5);
+    assert(!service->anyMotionActive() && !MotorProgramLock::held());
+    ok(s,"Crazy","start",R"({"value":true})"); ok(s,"Gravity","start",R"({"value":true})"); step(s,5);
+    assert(!service->anyMotionActive() && !MotorProgramLock::held());
+    pass("child role, add/enable without auto-start, queued start cancellation and conflicting requests");
+    // Drive the real ControlModule path, including release writes (a Button fires on any scheduler write).
+    ok(s,"Control","switch2Target",R"({"value":"Crazy.start"})");
+    ok(s,"Control","switch3Target",R"({"value":"Tower.stop"})");
+    unsigned surfaceDirty = dirtyCalls;
+    control->setValue(SurfaceControl::Switch, 1, 0); step(s, 3);
+    assert(!MotorProgramLock::held() && !service->anyMotionActive() && dirtyCalls == surfaceDirty);
+    control->setValue(SurfaceControl::Switch, 1, 255);
+    assert(dirtyCalls == surfaceDirty); step(s, 3);
+    assert(MotorProgramLock::held() && service->anyMotionActive());
+    control->setValue(SurfaceControl::Switch, 1, 0); step(s, 1);
+    assert(MotorProgramLock::held());
+    surfaceDirty = dirtyCalls;
+    control->setValue(SurfaceControl::Switch, 2, 255);
+    assert(dirtyCalls == surfaceDirty); step(s, 10);
+    assert(!MotorProgramLock::held() && !service->anyMotionActive());
+    control->setValue(SurfaceControl::Switch, 2, 0); step(s, 3);
+    assert(!MotorProgramLock::held() && !service->anyMotionActive());
+    pass("ControlModule switch start/stop, release ignored, live button writes do not mark configuration dirty");
+
     assert(layer->axisCount()==3 && layer->ready() && layer->referenced()); assert(!h->moveAbsoluteDeg(0,20).accepted);
     ok(s,"Tower","hours","{\"value\":3}"); ok(s,"Tower","minutes","{\"value\":0}"); ok(s,"Tower","syncTime","{\"value\":true}"); step(s,150);
     assert(std::strcmp(text(tower,"status"),"Normal")==0); assert(std::abs(h->rotaryMotorLayout()->angle()-90)<1.0);
     assert(std::abs(m->rotaryMotorLayout()->angle())<2.0); pass("three independent axes, ownership and normal tracking");
-    unsigned before=moves, p=posMoves, n=negMoves; ok(s,"Tower","crazy","{\"value\":true}"); step(s,300);
+    unsigned before=moves, p=posMoves, n=negMoves; ok(s,"Crazy","start","{\"value\":true}"); step(s,300);
     assert(moves>before && posMoves>p && negMoves>n); assert(std::strcmp(text(tower,"status"),"Normal")==0);
     pass("crazy movements in both directions and automatic return");
     // Twelve hours of accelerated logical clock time. The scheduler is called at 200 ms intervals,
@@ -206,13 +269,54 @@ int main() {
     assert(std::abs(WatchtowerLayout::nearestPosition(h->rotaryMotorLayout()->position(),90)-h->rotaryMotorLayout()->position()) < 2);
     std::printf("PASS: 12 simulated hours in normal mode, %u dirty notifications\n",dirtyCalls-checkpointsBefore);
     ok(s,"Tower","stop","{\"value\":true}"); step(s,100); before=moves; step(s,100); assert(moves==before && !service->anyMotionActive()); pass("stop prevents automatic restart");
+    // Real MoonLive code: general finite motion ABI, all eight slots and both host types.
+    motionScriptText = moonlive::kMotorProgramTemplate;
+    doc(s,R"({"Kinematics":{"ClockLayer":{"Tower":{"Sweep":{"type":"ScriptProgram","motionScript":"Sweep.mls","scriptDurationSec":0}}}}})"); step(s,5);
+    auto* sweep = s.firstByName("Sweep"); assert(sweep && static_cast<ScriptProgram*>(sweep)->canStart());
+    assert(!service->anyMotionActive() && !MotorProgramLock::held());
+    auto* scriptProgram = static_cast<ScriptProgram*>(sweep);
+    MotorProgramContext probe{}; probe.count=3; probe.nowUs=1000000; probe.axes[0]={-370.0,100,true}; probe.axes[1]={0,100,true}; probe.axes[2]={0,100,true};
+    assert(scriptProgram->begin(probe)); MotorProgramMove request{};
+    assert(scriptProgram->nextMove(0,probe,request)==ProgramStep::Move && request.target==-340 && request.speedPercent==20 && !request.pendulum);
+    assert(scriptProgram->nextMove(1,probe,request)==ProgramStep::Move && request.target==-30);
+    scriptProgram->end();
+    before=moves; ok(s,"Sweep","start",R"({"value":true})"); step(s);
+    assert(MotorProgramLock::held() && service->anyMotionActive());
+    assert(s.setControl("Sweep","scriptMaxDegrees",R"({"value":10})")==R::ReadOnly);
+    for (unsigned j=0;j<3000 && MotorProgramLock::held();++j) step(s);
+    assert(!MotorProgramLock::held() && moves>=before+18);
+    assert(!std::strcmp(text(sweep,"scriptHourMove"),"Settled") && !std::strcmp(text(sweep,"scriptDialMove"),"Settled"));
+    ok(s,"Tower","stop",R"({"value":true})"); step(s,100);
+    pass("ScriptProgram native sweep, unwrapped rotary targets, three axes, configuration lock and natural completion");
+    // Harmonic mode, deliberately settle the other axes, and reload while moving.
+    motionScriptText="class Timed { int nextDelta() { if (axis != 0) { return 0; } return 6000; } int moveSpeed() { return 0; } int moveMs() { return 2000; } }";
+    s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,4);
+    unsigned scriptHarmonic=pendulumMoves; double dialBefore=d->rotaryMotorLayout()->position();
+    ok(s,"Sweep","start",R"({"value":true})"); step(s); assert(service->anyMotionActive() && pendulumMoves==scriptHarmonic+1);
+    assert(!std::strcmp(text(sweep,"scriptDialMove"),"Settled"));
+    s.notifyFileChanged("/moonlive/Unrelated.mls"); step(s); assert(MotorProgramLock::held());
+    motionScriptText="class Invalid { int nextDelta() { return 9001; } int moveSpeed() { return 20; } int moveMs() { return 0; } }";
+    s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,100);
+    assert(!MotorProgramLock::held() && !service->anyMotionActive() && d->rotaryMotorLayout()->position()==dialBefore);
+    before=moves; ok(s,"Sweep","start",R"({"value":true})"); step(s,5);
+    assert(moves==before && !MotorProgramLock::held() && !std::strcmp(text(tower,"status"),"Script delta outside allowed travel"));
+    pass("ScriptProgram harmonic mode, idle dial, controlled reload, unrelated file and excessive delta rejection");
+    for (const char* bad : {"class Bad { int nextDelta() { return 3000; } int moveSpeed() { return 101; } int moveMs() { return 0; } }",
+                            "class Bad { int nextDelta() { return 3000; } int moveSpeed() { return 20; } int moveMs() { return 249; } }",
+                            "class Bad { int nextDelta() { return 3000; } }", "bad syntax"}) {
+        motionScriptText=bad; s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,3);
+        before=moves; ok(s,"Sweep","start",R"({"value":true})"); step(s,5);
+        assert(moves==before && !MotorProgramLock::held() && !service->anyMotionActive());
+    }
+    doc(s,R"({"Kinematics":{"ClockLayer":{"Tower":{"Sweep":null}}}})"); step(s,3);
+    pass("ScriptProgram invalid speed, duration, missing entry and syntax rejection");
     // Gravity uses actual host-generated machine code, not a mock script result.
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,5);
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,5);
     assert(!service->anyMotionActive() && std::strcmp(text(tower,"status"),"Select a valid gravity script first")==0);
     scriptText = moonlive::kGravityTemplate;
-    ok(s,"Tower","gravityScript","{\"value\":\"Gravity.mls\"}"); step(s,5);
-    if (tower->severity() == MoonModule::Severity::Error) std::fprintf(stderr,"Gravity compile: %s\n",tower->status());
-    assert(tower->severity() != MoonModule::Severity::Error);
+    ok(s,"Gravity","gravityScript","{\"value\":\"Gravity.mls\"}"); step(s,5);
+    if (gravity->severity() == MoonModule::Severity::Error) std::fprintf(stderr,"Gravity compile: %s\n",gravity->status());
+    assert(gravity->severity() != MoonModule::Severity::Error);
     // Prove both signed turning-point answers and distinct per-hand periods execute natively.
     moonlive::MoonLive native;
     assert(native.compile(scriptText.c_str(),moonlive::motorSwingBuiltins(),moonlive::motorSwingSysVars()));
@@ -250,29 +354,29 @@ int main() {
     ok(s,"Tower","syncTime","{\"value\":true}"); step(s,500);
     ok(s,"Tower","stop","{\"value\":true}"); step(s,100);
     const double oldDial=d->rotaryMotorLayout()->position();
-    p=posMoves; n=negMoves;
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,1);
+    p=posMoves; n=negMoves; scriptHarmonic=pendulumMoves;
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,1);
     // Near twelve o'clock, the first finite swing is >180 degrees. A shortest-path
     // conversion would incorrectly go back over the top instead of through the bottom.
     for (auto* hand : {h,m}) {
         MotorStatus first{}; assert(hand->getMotorStatus(first));
         assert(std::abs(double(first.targetPosition)-first.position)/hand->stepsPerUnit()>180.0);
     }
-    assert(pendulumMoves==2);
-    assert(std::strncmp(text(tower,"gravityHourSwing"),"72%:",4)==0);
-    assert(std::strncmp(text(tower,"gravityMinuteSwing"),"72%:",4)==0);
+    assert(pendulumMoves==scriptHarmonic+2);
+    assert(std::strncmp(text(gravity,"gravityHourSwing"),"72%:",4)==0);
+    assert(std::strncmp(text(gravity,"gravityMinuteSwing"),"72%:",4)==0);
     // Live damping is safe: the current endpoint remains fixed; subsequent swings use the new value.
     MotorStatus activeBefore{}, activeAfter{};
     assert(h->getMotorStatus(activeBefore));
     assert(service->anyMotionActive());
-    ok(s,"Tower","gravityDamping",R"({"value":25})");
+    ok(s,"Gravity","gravityDamping",R"({"value":25})");
     assert(h->getMotorStatus(activeAfter) && activeAfter.targetPosition==activeBefore.targetPosition);
-    assert(s.setControl("Tower","gravityCenterDeg",R"({"value":90})")==R::ReadOnly);
+    assert(s.setControl("Gravity","gravityCenterDeg",R"({"value":90})")==R::ReadOnly);
     bool hourUpdated=false, minuteUpdated=false;
     for (unsigned i=0;i<20000 && std::strcmp(text(tower,"status"),"Gravity: settled");++i) {
         step(s);
-        hourUpdated |= std::strncmp(text(tower,"gravityHourSwing"),"25%:",4)==0;
-        minuteUpdated |= std::strncmp(text(tower,"gravityMinuteSwing"),"25%:",4)==0;
+        hourUpdated |= std::strncmp(text(gravity,"gravityHourSwing"),"25%:",4)==0;
+        minuteUpdated |= std::strncmp(text(gravity,"gravityMinuteSwing"),"25%:",4)==0;
     }
     assert(hourUpdated && minuteUpdated);
     pass("live damping takes effect on both next swings without retargeting the active move");
@@ -281,15 +385,22 @@ int main() {
     assert(std::abs(h->rotaryMotorLayout()->angle()-180)<0.2 && std::abs(m->rotaryMotorLayout()->angle()-180)<0.2);
     assert(d->rotaryMotorLayout()->position()==oldDial);
     before=moves; step(s,100); assert(moves==before && !service->anyMotionActive());
+    assert(MotorProgramLock::held() && std::strcmp(text(tower,"activeProgram"),"Gravity")==0);
+    assert(s.setControl("Gravity","gravityCenterDeg",R"({"value":90})")==R::ReadOnly);
+    assert(s.setControl("MotorService","enabled",R"({"value":false})")==R::ReadOnly);
+    assert(s.setControl("Gravity","enabled",R"({"value":false})")==R::ReadOnly);
+    assert(!applyStateDocument(s,R"({"Kinematics":{"ClockLayer":{"Tower":{"Gravity":null}}}})",StateSource::Request).ok);
+    assert(!applyStateDocument(s,R"({"Kinematics":{"ClockLayer":{"Tower":{"Gravity":{"$name":"OtherGravity"}}}}})",StateSource::Request).ok);
+    pass("settled program keeps global configuration, rename and deletion locked");
     pass("first swing through bottom, both directions, damped settlement, stationary dial and hold");
     ok(s,"Tower","normal","{\"value\":true}"); step(s,500);
     assert(std::strcmp(text(tower,"status"),"Normal")==0);
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,1);
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,1);
     assert(service->anyMotionActive());
     ok(s,"Tower","normal","{\"value\":true}"); step(s,500);
     assert(std::strcmp(text(tower,"status"),"Normal")==0);
     pass("controlled return to normal during gravity swing");
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,1); assert(service->anyMotionActive());
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,1); assert(service->anyMotionActive());
     // A different script edit must not interrupt this motion mode.
     s.notifyFileChanged("/moonlive/Other.mle"); s.requestPrepareTree(); step(s,1);
     assert(std::strcmp(text(tower,"status"),"Gravity: swinging")==0);
@@ -297,23 +408,63 @@ int main() {
     scriptText = "class Bad { int nextAngle() { return 20000; } int swingMs() { return 1000; } }";
     s.notifyFileChanged("/moonlive/Gravity.mls"); s.requestPrepareTree(); step(s,100);
     assert(!service->anyMotionActive() && std::strcmp(text(tower,"status"),"Stopped")==0);
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,20);
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,20);
     assert(!service->anyMotionActive() && std::strcmp(text(tower,"status"),"Gravity script or movement rejected")==0);
     scriptText = "bad syntax"; s.notifyFileChanged("/moonlive/Gravity.mls"); s.requestPrepareTree(); step(s,2);
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,5);
-    assert(!service->anyMotionActive() && tower->severity()==MoonModule::Severity::Error);
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,5);
+    assert(!service->anyMotionActive() && gravity->severity()==MoonModule::Severity::Error);
     pass("reload while active, unrelated script edit, invalid target and failed compile");
     scriptText=moonlive::kGravityTemplate; executableMemory=false;
     s.notifyFileChanged("/moonlive/Gravity.mls"); s.requestPrepareTree(); step(s,2);
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,5);
-    assert(!service->anyMotionActive() && tower->severity()==MoonModule::Severity::Error);
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,5);
+    assert(!service->anyMotionActive() && gravity->severity()==MoonModule::Severity::Error);
     executableMemory=true; scriptText += "\n";
     s.notifyFileChanged("/moonlive/Gravity.mls"); s.requestPrepareTree(); step(s,2);
     ok(s,"Tower","normal","{\"value\":true}"); step(s,500);
-    ok(s,"Tower","gravity","{\"value\":true}"); step(s,1); assert(service->anyMotionActive());
+    ok(s,"Gravity","start","{\"value\":true}"); step(s,1); assert(service->anyMotionActive());
     ok(s,"Tower","stop","{\"value\":true}"); step(s,100);
     before=moves; step(s,100); assert(moves==before&&!service->anyMotionActive());
     pass("executable memory failure, recovery and explicit gravity stop");
+    assert(!MotorProgramLock::held() && std::strcmp(text(tower,"activeProgram"),"--")==0);
+    ok(s,"Crazy","crazyDurationSec",R"({"value":0})");
+    ok(s,"Crazy","crazyPauseMs",R"({"value":5000})");
+    ok(s,"Crazy","crazyMinDegrees",R"({"value":90})");
+    ok(s,"Crazy","crazyMaxDegrees",R"({"value":90})");
+    ok(s,"Crazy","start",R"({"value":true})"); step(s);
+    assert(service->anyMotionActive() && MotorProgramLock::held());
+    assert(std::strcmp(text(tower,"activeProgram"),"Crazy")==0);
+    // Switch directly to Gravity while Crazy is moving. Host stops old IDs first.
+    ok(s,"Gravity","start",R"({"value":true})");
+    for (unsigned i=0;i<100 && std::strcmp(text(tower,"activeProgram"),"Gravity");++i) step(s);
+    assert(std::strcmp(text(tower,"activeProgram"),"Gravity")==0 && MotorProgramLock::held());
+    ok(s,"Tower","stop",R"({"value":true})"); step(s,100); assert(!MotorProgramLock::held()&&!service->anyMotionActive());
+    pass("direct child-program handoff stops previous IDs before starting new program");
+    ok(s,"Crazy","start",R"({"value":true})"); step(s); assert(service->anyMotionActive());
+    waitIdle(s,service); step(s); assert(MotorProgramLock::held()&&!service->anyMotionActive());
+    assert(s.setControl("Crazy","crazyPauseMs",R"({"value":0})")==R::ReadOnly);
+    assert(s.setControl("ClockLayer","layoutName",R"({"value":""})")==R::ReadOnly);
+    assert(s.setControl("MotorService","enabled",R"({"value":false})")==R::ReadOnly);
+    ok(s,"ClockLayer","stop",R"({"value":true})"); step(s,2);
+    before=moves; step(s,400); assert(moves==before&&!MotorProgramLock::held()&&!service->anyMotionActive());
+    pass("idle Crazy pause stays locked; layer stop cancels program without restart");
+    // Inactive programs are ordinary editable children again.
+    doc(s,R"({"Kinematics":{"ClockLayer":{"Tower":{"Crazy":{"$name":"Crazy2"},"Spare":{"type":"CrazyProgram"}}}}})"); step(s,5);
+    assert(s.firstByName("Crazy2")==crazy && s.firstByName("Spare") && !service->anyMotionActive());
+    doc(s,R"({"Kinematics":{"ClockLayer":{"Tower":{"Spare":null}}}})"); step(s,5);
+    assert(!s.firstByName("Spare"));
+    pass("stopped child rename, add and removal without motor movement");
+    // Exercise the same Stored path used when a migrated Kinematics.json is uploaded.
+    doc(s,R"({"Kinematics":{"ClockLayer":{"Tower":{"Crazy2":{"type":"CrazyProgram","$patch":"replace","enabled":true,"crazyPauseMs":4321,"crazySpeedPercent":67},"Gravity":{"type":"GravityProgram","$patch":"replace","enabled":true,"gravityScript":"Gravity.mls","gravityDamping":43}}}}})",StateSource::Stored);
+    step(s,5);
+    int32_t savedPause=0, savedDamping=0;
+    assert(s.getControlWide("Crazy2","crazyPauseMs",savedPause) && savedPause==4321);
+    assert(s.getControlWide("Gravity","gravityDamping",savedDamping) && savedDamping==43);
+    JsonSink saved; saved.append("{"); writeStateMember(saved,*s.topOfType("Kinematics"),true); saved.append("}");
+    assert(!saved.overflowed() && std::strstr(saved.data(),"\"CrazyProgram\"") && std::strstr(saved.data(),"\"GravityProgram\""));
+    assert(!std::strstr(saved.data(),"\"activeProgram\"") && !std::strstr(saved.data(),"\"start\""));
+    doc(s,saved.data(),StateSource::Stored); step(s,5);
+    assert(!service->anyMotionActive()&&!MotorProgramLock::held());
+    pass("stored child settings round-trip without saving an active program or auto-starting");
     doc(s,R"({"MotorDrivers":{"M":{"$name":"MinuteMotor"}}})"); step(s,60); assert(std::strcmp(layer->driverName(1),"MinuteMotor")==0 && layer->ready());
     pass("kinematic driver reference follows rename");
     ok(s,"MotorService","enabled","{\"value\":false}"); step(s,2); assert(allocations==0&&!h->ready());
@@ -331,6 +482,126 @@ int main() {
     ok(s,"MS","jogReverse","{\"value\":true}"); waitIdle(s,service); step(s,5);
     assert(std::abs(x->linearMotorLayout()->positionMm())<0.01 && std::abs(y->linearMotorLayout()->positionMm())<0.01);
     pass("MasterSlave coordinated forward/reverse with opposite directions");
+    // Same child types, but a single bounded master coordinate and a signed affine slave.
+    auto* ms = s.firstByName("MS");
+    doc(s,R"({"MotorLayout":{"Coupling":{"ratio":"-2","offsetMm":"5"}},"Kinematics":{"Pair":{"MS":{"LinearCrazy":{"type":"CrazyProgram","crazyMinMm":5,"crazyMaxMm":15,"crazyPauseMs":5000},"LinearGravity":{"type":"GravityProgram","gravityScript":"Gravity.mls","gravityCenterMm":25,"gravityDamping":72,"gravityHalfMs":1800}}}}})"); step(s,5);
+    auto* lg = s.firstByName("LinearGravity");
+    int32_t savedValue = 0;
+    assert(s.getControlWide("LinearCrazy","crazyMinMm",savedValue) && savedValue==5);
+    assert(s.getControlWide("LinearGravity","gravityCenterMm",savedValue) && savedValue==25);
+    assert(!s.getControlWide("LinearCrazy","crazyMinDegrees",savedValue));
+    assert(!s.getControlWide("LinearGravity","gravityCenterDeg",savedValue));
+    assert(!service->anyMotionActive() && !MotorProgramLock::held());
+    ok(s,"MS","resync",R"({"value":true})"); waitIdle(s,service); step(s,2);
+    assert(std::abs(y->linearMotorLayout()->position()-5)<.01);
+    auto checkPair = [&]() {
+        double m = x->linearMotorLayout()->position(), v = y->linearMotorLayout()->position();
+        assert(std::abs(v-(-2*m+5))<.1);
+        assert(m>=-22.5 && m<=27.5 && v>=-50 && v<=50);
+    };
+    ok(s,"MS","targetPositionMm",R"({"value":-10})"); ok(s,"MS","cue",R"({"value":true})"); waitIdle(s,service); step(s,2); checkPair();
+    ok(s,"LinearGravity","gravityCenterMm",R"({"value":40})"); before=moves;
+    ok(s,"LinearGravity","start",R"({"value":true})"); step(s,3);
+    assert(moves==before && !MotorProgramLock::held() && !service->anyMotionActive());
+    ok(s,"LinearGravity","gravityCenterMm",R"({"value":25})");
+    unsigned harmonicBefore=pendulumMoves;
+    ok(s,"LinearGravity","start",R"({"value":true})"); step(s);
+    assert(service->anyMotionActive() && pendulumMoves==harmonicBefore+2);
+    assert(!std::strcmp(text(ms,"activeProgram"),"LinearGravity"));
+    // First overshoot crosses the equilibrium but must stop at the slave-derived common limit.
+    MotorStatus mx{}, sy{};
+    assert(x->getMotorStatus(mx) && y->getMotorStatus(sy));
+    const double firstTarget = x->linearMotorLayout()->position() + (double(mx.targetPosition) - mx.position) / x->stepsPerMm();
+    const double slaveTarget = y->linearMotorLayout()->position() + (double(sy.targetPosition) - sy.position) / y->stepsPerMm();
+    assert(firstTarget>27 && firstTarget<27.5 && slaveTarget>=-50 && std::abs(slaveTarget-(-2*firstTarget+5))<.01);
+    ok(s,"LinearGravity","gravityDamping",R"({"value":25})");
+    for (unsigned j=0;j<10000 && std::strcmp(text(ms,"status"),"Gravity: settled");++j) {
+        step(s);
+        if (!service->anyMotionActive()) checkPair();
+    }
+    if (std::strcmp(text(ms,"status"),"Gravity: settled")) std::fprintf(stderr,"linear Gravity: %s, %s, positions %.6f %.6f\n",text(ms,"status"),text(lg,"gravityMasterSwing"),x->linearMotorLayout()->position(),y->linearMotorLayout()->position());
+    assert(!std::strcmp(text(ms,"status"),"Gravity: settled"));
+    assert(std::abs(x->linearMotorLayout()->position()-25)<.01 && std::abs(y->linearMotorLayout()->position()+45)<.02);
+    assert(MotorProgramLock::held() && !service->anyMotionActive());
+    assert(s.setControl("LinearGravity","gravityCenterMm",R"({"value":0})")==R::ReadOnly);
+    before=moves; ok(s,"MS","jogForward",R"({"value":true})"); step(s,3); assert(moves==before);
+    pass("linear Gravity shared range, negative ratio and offset, harmonic pair, live damping and settled lock");
+    ok(s,"LinearCrazy","start",R"({"value":true})"); step(s); assert(service->anyMotionActive());
+    waitIdle(s,service); step(s); checkPair(); assert(MotorProgramLock::held());
+    assert(s.setControl("LinearCrazy","crazyPauseMs",R"({"value":0})")==R::ReadOnly);
+    ok(s,"Pair","stop",R"({"value":true})"); step(s,3); before=moves; step(s,400);
+    assert(moves==before && !MotorProgramLock::held() && !service->anyMotionActive());
+    pass("linear Crazy starts from settled Gravity, bounded target, paused lock and layer stop");
+    ok(s,"LinearCrazy","crazyDurationSec",R"({"value":2})");
+    ok(s,"LinearCrazy","start",R"({"value":true})"); step(s,250); checkPair();
+    assert(!MotorProgramLock::held() && !service->anyMotionActive() && !std::strcmp(text(ms,"activeProgram"),"--"));
+    pass("linear Crazy duration stops rather than returning to a clock mode");
+    // Same script binding drives the bounded virtual master axis with a negative ratio and offset.
+    motionScriptText = moonlive::kMotorProgramTemplate;
+    doc(s,R"({"Kinematics":{"Pair":{"MS":{"LinearScript":{"type":"ScriptProgram","motionScript":"Sweep.mls","scriptDurationSec":0}}}}})"); step(s,4);
+    auto* linearScript=s.firstByName("LinearScript"); assert(linearScript && static_cast<ScriptProgram*>(linearScript)->canStart());
+    assert(s.getControlWide("LinearScript","scriptMaxMm",savedValue) && savedValue==10);
+    assert(!s.getControlWide("LinearScript","scriptMaxDegrees",savedValue));
+    before=moves; ok(s,"LinearScript","start",R"({"value":true})"); step(s);
+    assert(MotorProgramLock::held() && service->anyMotionActive());
+    for (unsigned j=0;j<3000 && MotorProgramLock::held();++j) { step(s); if (!service->anyMotionActive()) checkPair(); }
+    assert(!MotorProgramLock::held() && !service->anyMotionActive() && moves==before+12);
+    checkPair(); pass("ScriptProgram on MasterSlave: six paired moves with negative ratio and offset");
+    // Actual shared limit, independently of the 10 mm configured per-move cap.
+    ok(s,"MS","targetPositionMm",R"({"value":25})"); ok(s,"MS","cue",R"({"value":true})"); waitIdle(s,service); step(s,2); checkPair();
+    motionScriptText="class Boundary { int nextDelta() { return 300; } int moveSpeed() { return 20; } int moveMs() { return 0; } }";
+    s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,4);
+    before=moves; ok(s,"LinearScript","start",R"({"value":true})"); step(s,4);
+    assert(moves==before && !MotorProgramLock::held() && !service->anyMotionActive());
+    assert(!std::strcmp(text(ms,"status"),"Script delta outside allowed travel"));
+    // Observe the actual ABI: position, count, axis, type, boundaries, index and time.
+    motionScriptText="class Probe { int nextDelta() { if (axis != 0 || axisCount != 1 || linear != 1 || position != 2500 || minDelta != -1000 || maxDelta < 240 || maxDelta > 250 || moveIndex != 0 || elapsedMs != 0) { return 300; } return -300; } int moveSpeed() { return 20; } int moveMs() { return 0; } }";
+    s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,4);
+    ok(s,"LinearScript","start",R"({"value":true})"); step(s);
+    assert(service->anyMotionActive()); waitIdle(s,service); ok(s,"MS","stop",R"({"value":true})"); step(s,4); checkPair();
+    assert(std::abs(x->linearMotorLayout()->position()-22)<.01);
+    pass("ScriptProgram shared soft limit and all eight ABI slots checked through native script");
+    // Performance time counts from begin, including the pause; expiry cannot restart motion.
+    motionScriptText="class Forever { int nextDelta() { return -300; } int moveSpeed() { return 20; } int moveMs() { return 0; } }";
+    s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,4);
+    ok(s,"LinearScript","scriptDurationSec",R"({"value":1})"); ok(s,"LinearScript","scriptPauseMs",R"({"value":5000})");
+    before=moves; ok(s,"LinearScript","start",R"({"value":true})"); step(s,100);
+    assert(moves==before+2 && !MotorProgramLock::held() && !service->anyMotionActive());
+    step(s,300); assert(moves==before+2); checkPair();
+    ok(s,"LinearScript","scriptDurationSec",R"({"value":0})"); ok(s,"LinearScript","scriptPauseMs",R"({"value":200})");
+    pass("ScriptProgram timeout during pause stops without restarting");
+    motionScriptText="class TooFar { int nextDelta() { return 1000000; } int moveSpeed() { return 20; } int moveMs() { return 0; } }";
+    s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,4);
+    before=moves; ok(s,"LinearScript","start",R"({"value":true})"); step(s,4);
+    assert(moves==before && !MotorProgramLock::held() && !service->anyMotionActive());
+    motionScriptText="class Harmonic { int nextDelta() { if (moveIndex >= 1) { return 0; } if (minDelta <= -300) { return -300; } return 300; } int moveSpeed() { return 0; } int moveMs() { return 1800; } }";
+    s.notifyFileChanged("/moonlive/Sweep.mls"); s.requestPrepareTree(); step(s,4);
+    scriptHarmonic=pendulumMoves; ok(s,"LinearScript","start",R"({"value":true})"); step(s);
+    assert(service->anyMotionActive() && pendulumMoves==scriptHarmonic+2);
+    for (unsigned j=0;j<2000 && MotorProgramLock::held();++j) step(s);
+    assert(!MotorProgramLock::held() && !service->anyMotionActive()); checkPair();
+    doc(s,R"({"Kinematics":{"Pair":{"MS":{"LinearScript":null}}}})"); step(s,3);
+    pass("ScriptProgram linear bounds rejection and paired harmonic execution");
+    // Positive ratio, offset, and a direct active-to-active program handoff.
+    doc(s,R"({"MotorLayout":{"Coupling":{"ratio":"1","offsetMm":"3"}}})"); step(s,5);
+    ok(s,"MS","resync",R"({"value":true})"); waitIdle(s,service); step(s,2);
+    assert(std::abs(y->linearMotorLayout()->position()-x->linearMotorLayout()->position()-3)<.01);
+    ok(s,"LinearGravity","gravityCenterMm",R"({"value":0})");
+    ok(s,"LinearCrazy","crazyDurationSec",R"({"value":0})");
+    ok(s,"LinearCrazy","crazyMaxMm",R"({"value":20})"); ok(s,"LinearCrazy","crazyMinMm",R"({"value":20})");
+    ok(s,"LinearCrazy","crazySpeedPercent",R"({"value":20})");
+    ok(s,"LinearCrazy","start",R"({"value":true})"); step(s,2); assert(service->anyMotionActive());
+    ok(s,"LinearGravity","start",R"({"value":true})");
+    for (unsigned j=0;j<100 && std::strcmp(text(ms,"activeProgram"),"LinearGravity");++j) step(s);
+    assert(!std::strcmp(text(ms,"activeProgram"),"LinearGravity") && MotorProgramLock::held());
+    ok(s,"MS","stop",R"({"value":true})"); waitIdle(s,service); step(s,3); before=moves; step(s,200);
+    assert(!MotorProgramLock::held() && !service->anyMotionActive() && moves==before);
+    assert(std::abs(y->linearMotorLayout()->position()-x->linearMotorLayout()->position()-3)<.1);
+    pass("positive ratio and offset, active program handoff and explicit stop without restart");
+    // Restore the original geometry and references for subsequent limit/homing tests.
+    doc(s,R"({"Kinematics":{"Pair":{"MS":{"LinearCrazy":null,"LinearGravity":null}}},"MotorLayout":{"Coupling":{"ratio":"-1","offsetMm":"0"}}})"); step(s,5);
+    ok(s,"MS","resync",R"({"value":true})"); waitIdle(s,service); step(s,2);
+    ok(s,"MS","targetPositionMm",R"({"value":0})"); ok(s,"MS","cue",R"({"value":true})"); waitIdle(s,service); step(s,2);
     // Abort a new movement, require invalid references and do not resume automatically.
     ok(s,"MS","jogForward","{\"value\":true}"); step(s,1); assert(service->anyMotionActive());
     ok(s,"MS","abort","{\"value\":true}"); step(s,5); assert(!service->anyMotionActive() && !x->referenced() && !y->referenced());
@@ -402,6 +673,12 @@ int main() {
     ok(s,"MS","jogForward",R"({"value":true})"); step(s,2); assert(service->anyMotionActive()); trigger(12,true); step(s,5);
     assert(!service->anyMotionActive() && !x->referenced() && !y->referenced());
     pass("claimed-axis homing refused and limit hit aborts coordinated peer");
+    trigger(12,false); ref(x); ref(y);
+    doc(s,R"({"Kinematics":{"Pair":{"MS":{"LimitGravity":{"type":"GravityProgram","gravityScript":"Gravity.mls","gravityCenterMm":10}}}}})"); step(s,4);
+    ok(s,"LimitGravity","start",R"({"value":true})"); step(s,2); assert(service->anyMotionActive() && MotorProgramLock::held());
+    trigger(12,true); step(s,6); before=moves; step(s,20);
+    assert(!service->anyMotionActive() && !MotorProgramLock::held() && !x->referenced() && !y->referenced() && moves==before);
+    pass("physical limit hit during linear Gravity aborts peer and cancels program");
     // Restricted rotary uses end switches, not its stored index assignment.
     ok(s,"Dial","continuousRotation",R"({"value":false})"); step(s,3);
     ok(s,"Dial","minEndSwitchPin",R"({"value":16})"); step(s,3);

@@ -110,6 +110,7 @@ public:
             case ModuleRole::MotorLayout: suffix = "MotorLayout"; break;
             case ModuleRole::MotorEffects: suffix = "Effect"; break;
             case ModuleRole::KinematicsLayout: suffix = "Layout"; break;
+            case ModuleRole::MotorProgram: suffix = "Program"; break;
             case ModuleRole::MotorLayer:
             case ModuleRole::KinematicsLayer:
             case ModuleRole::Kinematics: return typeName;

@@ -1289,11 +1289,9 @@ function renderModuleTree(mod, parentEl, depth) {
     const children = shownChildren(mod);
     if (!childrenEl || children.length === 0) return;
 
-    // One rule: a TOP-LEVEL module shows its children one at a time behind a tab strip, so its card
-    // stays short however many children it has. Deeper levels stack as before. The tabs are derived
-    // from mod.children on every render, so adding a layer adds its tab: there is no tab registry
-    // to keep in sync, which is the whole of the "dynamic" requirement.
-    if (depth === 0) {
+    // Top-level containers use tabs; a motor program host opts in at any depth.
+    // The parent command panel remains visible, and changing tabs is view-only.
+    if (depth === 0 || rolesAcceptedBy(mod).includes("motorprogram")) {
         // The "+" and 🗑 tabs take over the footer's buttons, so hide its duplicates. The
         // footer element stays: it is what the tab's handler walks up to find this card's mod.
         for (const btn of card.querySelectorAll(".card-footer > .add-btn")) btn.style.display = "none";
@@ -1853,13 +1851,40 @@ function moduleTitle(mod) {
 // A future control-section schema can supply this same shape without changing the renderer.
 const CONTROL_SECTIONS = {
     Watchtower: {
-        main: ["clock", "status", "normal", "crazy", "gravity", "stop", "abort"],
+        main: ["clock", "status", "activeProgram", "normal", "crazy", "gravity", "stop", "abort"],
         sections: [
             { id: "time", title: "Time synchronization", names: ["hours", "minutes", "syncTime"] },
-            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyPauseMs", "crazyDurationSec"] },
+            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyMinMm", "crazyMaxMm", "crazyPauseMs", "crazyDurationSec"] },
             { id: "gravity", title: "Gravity settings", names: ["gravityCenterDeg", "gravityDamping", "gravityHourMs", "gravityMinuteMs", "gravityScript"] },
             { id: "return", title: "Return and alignment", names: ["returnSpeedPercent"] },
-            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing"] },
+            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing", "gravityMasterSwing"] },
+        ],
+    },
+    MasterSlave: {
+        main: ["status", "activeProgram", "commonTravelMm", "stop", "abort"],
+        sections: [
+            { id: "movement", title: "Manual movement", names: ["speedMmPerSec", "distanceMm", "targetPositionMm", "jogForward", "jogReverse", "cue", "runForward", "runReverse"] },
+            { id: "resync", title: "Synchronization", names: ["resyncSpeedMmPerSec", "resync", "slaveTargetMm", "syncErrorMm"] },
+        ],
+    },
+    CrazyProgram: {
+        main: ["start"],
+        sections: [
+            { id: "crazy", title: "Crazy settings", names: ["crazySpeedPercent", "crazyMinDegrees", "crazyMaxDegrees", "crazyMinMm", "crazyMaxMm", "crazyPauseMs", "crazyDurationSec"] },
+        ],
+    },
+    ScriptProgram: {
+        main: ["start", "motionScript"],
+        sections: [
+            { id: "motion", title: "Script settings", names: ["scriptMaxDegrees", "scriptMaxMm", "scriptPauseMs", "scriptDurationSec"] },
+            { id: "diagnostics", title: "Movement diagnostics", names: ["scriptHourMove", "scriptMinuteMove", "scriptDialMove", "scriptMasterMove"] },
+        ],
+    },
+    GravityProgram: {
+        main: ["start", "gravityDamping", "gravityScript"],
+        sections: [
+            { id: "gravity", title: "Gravity settings", names: ["gravityCenterDeg", "gravityHourMs", "gravityMinuteMs", "gravityCenterMm", "gravityHalfMs"] },
+            { id: "diagnostics", title: "Swing diagnostics", names: ["gravityHourSwing", "gravityMinuteSwing", "gravityMasterSwing"] },
         ],
     },
 };
@@ -3858,10 +3883,10 @@ async function openDocumentPopup(anchorEl, moduleName) {
 //
 // Generated from the state the device already sends, so the picker can only ever offer something
 // that exists: a typed "Drivers.palette" is invisible when misspelled until the fader silently does
-// nothing. Text, file paths, passwords and buttons are left out, because a fader cannot meaningfully
-// move a filename and offering it produces a control that looks assigned and is not.
+// nothing. Text, file paths and passwords are left out. A live, unconfirmed button can
+// be driven by a switch, but never by a fader or encoder. Confirmed actions stay in their own panel.
 const ASSIGNABLE_TYPES = new Set(["uint8", "uint16", "int16", "int32", "bool", "select", "palette", "pin"]);
-function assignableTargets() {
+function assignableTargets(kind) {
     const out = [];
     const walk = (mods) => {
         for (const m of mods || []) {
@@ -3869,7 +3894,8 @@ function assignableTargets() {
                 // Not the surface's OWN controls: a fader driving another fader is a loop, and the
                 // hidden "...Target" strings are the assignments themselves.
                 if (m.type === "ControlModule") continue;
-                if (ASSIGNABLE_TYPES.has(c.type)) out.push({module: m.name, control: c.name});
+                if (ASSIGNABLE_TYPES.has(c.type) || (kind === "switch" && c.type === "button" && c.live && !c.confirm && !c.hidden && !c.readonly))
+                    out.push({module: m.name, control: c.name});
             }
             walk(m.children);
         }
@@ -3901,7 +3927,7 @@ function setAssignMode(on) {
 
 function attachTargetPopup(row, input, ctrl) {
     const show = () => openSurfacePopup(input, ctrl.name, (body, close) => {
-        const pairs = assignableTargets();
+        const pairs = assignableTargets(surfaceBank(ctrl));
         const [curMod, curCtl] = (ctrl.target || "").split(".");
 
         const mkRow = (label, el) => {

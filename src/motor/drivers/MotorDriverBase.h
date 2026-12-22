@@ -268,8 +268,9 @@ public:
             controls_.count();
 
         controls_.addButton("stop");
-        controls_.addButton("abort");
         controls_.setLive(stop);
+        controls_.addButton("abort");
+        controls_.setLive(controls_.count() - 1);
 
         controls_.addReadOnly("state", stateText, sizeof(stateText));
 

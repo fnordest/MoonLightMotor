@@ -13,6 +13,14 @@ with tempfile.TemporaryDirectory() as tmp:
         rename(from, to) { renameViewKeys(from, to); },
         accepts(yes) { availableTypes = yes ? [{name:"Watchtower", acceptsChildRoles:"motorprogram"}] : []; },
         matches(mod) { const layout = controlSections(mod); return controlSectionsMatch(document.querySelector(".card"), layout); },
+        targets(kind) { return assignableTargets(kind); },
+        mountTree(root) {
+            availableTypes = [
+                {name:"Kinematics", acceptsChildRoles:"kinematicslayer"}, {name:"KinLayer", acceptsChildRoles:"kinematics"},
+                {name:"Watchtower", acceptsChildRoles:"motorprogram"}, {name:"MasterSlave", acceptsChildRoles:"motorprogram"}, {name:"CrazyProgram", role:"motorprogram"}, {name:"GravityProgram", role:"motorprogram"}, {name:"ScriptProgram", role:"motorprogram"},
+            ];
+            state = {modules: [root]}; selectedModule = root.name; selectedTabs = {}; renderCards();
+        },
     };\n'''
     (ui/'app.js').write_text(code)
     shutil.copyfile(ui/'vendor/prism.js',ui/'prism.js')
@@ -127,6 +135,98 @@ with tempfile.TemporaryDirectory() as tmp:
         page.evaluate("document.querySelector('.card').style.width='300px'")
         assert page.locator('.fileedit-bar').evaluate('(e)=>e.scrollWidth<=e.clientWidth+1')
         print('PASS: editor toolbar fits narrow cards')
+        # Real nested shape: the Watchtower card is at depth 2 under a tabbed root.
+        def pick(names):
+            return [dict(c, hidden=False) for c in controls if c['name'] in names]
+        start=dict(name='start',type='button',value=0)
+        crazy=dict(name='Crazy',type='CrazyProgram',role='motorprogram',enabled=True,controls=[start]+pick(['crazySpeedPercent','crazyMinDegrees','crazyMaxDegrees','crazyPauseMs','crazyDurationSec']),children=[])
+        gravity_program=dict(name='Gravity',type='GravityProgram',role='motorprogram',enabled=True,controls=[start]+pick(['gravityScript','gravityDamping','gravityCenterDeg','gravityHourMs','gravityMinuteMs','gravityHourSwing','gravityMinuteSwing']),children=[])
+        tower=dict(name='Tower2',type='Watchtower',role='kinematics',enabled=True,controls=pick(['clock','status','normal','stop','abort','hours','minutes','syncTime','returnSpeedPercent'])+[dict(name='activeProgram',type='display',value='--')],children=[crazy,gravity_program])
+        layer=dict(name='ClockLayer',type='KinLayer',role='kinematicslayer',enabled=True,controls=[],children=[tower])
+        root=dict(name='Kinematics',type='Kinematics',role='generic',enabled=True,controls=[],children=[layer])
+        page.evaluate('(m)=>uiSmoke.mountTree(m)',root)
+        tower_card=page.locator('.card[data-module=Tower2]')
+        assert tower_card.locator(':scope > .control-row[data-key=stop] button').is_visible()
+        assert tower_card.locator(':scope > .control-row[data-key=abort] button').is_visible()
+        assert page.locator('.card[data-module=Crazy]').is_visible() and page.locator('.card[data-module=Gravity]').count()==0
+        assert page.locator('.tab[data-tab-mid=Gravity]').is_visible()
+        writes=page.evaluate('apiWrites.length')
+        page.locator('.tab[data-tab-mid=Gravity]').click()
+        assert page.locator('.card[data-module=Gravity]').is_visible() and page.locator('.card[data-module=Crazy]').count()==0
+        assert tower_card.locator(':scope > .control-row[data-key=stop] button').is_visible()
+        assert page.locator('.card[data-module=Gravity] .control-fileedit').is_hidden()
+        assert page.evaluate('apiWrites.length')==writes
+        print('PASS: nested program tabs show only one child, do not start motion, and leave parent stop/abort visible')
+        page.locator('.card[data-module=Gravity] .control-row[data-key=start] button').click()
+        page.wait_for_function('apiWrites.some(w=>w.path==="/api/control" && JSON.parse(w.body).control==="start" && JSON.parse(w.body).module==="Gravity")')
+        page.locator('.card[data-module=Gravity] .fileedit-toggle').click()
+        assert page.locator('.card[data-module=Gravity] .control-fileedit').is_visible()
+        page.locator('.tab[data-tab-mid=Crazy]').click()
+        page.locator('.tab[data-tab-mid=Gravity]').click()
+        assert page.locator('.card[data-module=Gravity] .control-fileedit').is_visible()
+        print('PASS: explicit start addresses the selected child; script disclosure survives nested tab changes')
+        # MasterSlave uses the same program tabs, but the controls use millimetres.
+        def field(name, value, minimum, maximum, typ='uint16'):
+            return dict(name=name,type=typ,value=value,min=minimum,max=maximum,numberField=True)
+        linear_crazy=dict(crazy,name='LinearCrazy',controls=[start]+pick(['crazySpeedPercent','crazyPauseMs','crazyDurationSec'])+[field('crazyMinMm',1,1,10000),field('crazyMaxMm',10,1,10000)])
+        linear_gravity=dict(gravity_program,name='LinearGravity',controls=[start]+pick(['gravityScript','gravityDamping'])+[field('gravityCenterMm',0,-5000,5000,'int16'),field('gravityHalfMs',1800,250,10000),dict(name='gravityMasterSwing',type='display',value='--')])
+        master_controls=[dict(name='status',type='display',value='Ready'),dict(name='activeProgram',type='display',value='--'),dict(name='commonTravelMm',type='display',value='-22.497 .. 27.497')]
+        master_controls += [field('speedMmPerSec',5,1,255),field('distanceMm',10,1,5000),field('targetPositionMm',0,-5000,5000,'int16'),field('resyncSpeedMmPerSec',1,1,255,'int16')]
+        master_controls += [dict(name=name,type='button',value=0) for name in ('jogForward','jogReverse','cue','runForward','runReverse','resync','stop','abort')]
+        master_controls += [dict(name=name,type='display',value='0.000') for name in ('slaveTargetMm','syncErrorMm')]
+        ms=dict(name='PairController',type='MasterSlave',role='kinematics',enabled=True,controls=master_controls,children=[linear_crazy,linear_gravity])
+        pair=dict(layer,name='Pair',children=[ms]); root=dict(root,children=[pair])
+        page.evaluate('(m)=>uiSmoke.mountTree(m)',root)
+        card=page.locator('.card[data-module=PairController]')
+        assert card.locator(':scope > .control-row[data-key=commonTravelMm]').is_visible()
+        assert card.locator(':scope > .control-row[data-key=stop] button').is_visible()
+        assert card.locator(':scope > .control-row[data-key=abort] button').is_visible()
+        manual=card.locator(':scope > details[data-control-section=movement]')
+        assert not manual.evaluate('(e)=>e.open')
+        manual.locator('summary').click(); assert manual.locator('[data-key=cue] button').is_visible()
+        writes=page.evaluate('apiWrites.length')
+        page.locator('.tab[data-tab-mid=LinearGravity]').click()
+        gcard=page.locator('.card[data-module=LinearGravity]')
+        gcard.locator('details[data-control-section=gravity] summary').click()
+        assert gcard.locator('[data-key=gravityCenterMm] input').is_visible()
+        assert gcard.locator('[data-key=gravityCenterDeg]').count()==0
+        assert card.locator(':scope > .control-row[data-key=stop] button').is_visible()
+        assert gcard.locator('.control-fileedit').is_hidden()
+        assert page.evaluate('apiWrites.length')==writes
+        gcard.locator('[data-key=start] button').click()
+        page.wait_for_function('apiWrites.some(w=>w.path==="/api/control" && JSON.parse(w.body).control==="start" && JSON.parse(w.body).module==="LinearGravity")')
+        print('PASS: MasterSlave tabs, common range, collapsed manual controls and linear Gravity start dispatch')
+        # ScriptProgram uses existing nested tabs and shared editor disclosure.
+        script_controls=[start,dict(name='motionScript',type='filepath',value='Gravity.mls',dir='/moonlive',ext='.mls'),field('scriptMaxMm',10,1,10000),field('scriptPauseMs',200,0,5000),field('scriptDurationSec',20,0,3600),dict(name='scriptMasterMove',type='display',value='--')]
+        ms['children'].append(dict(name='LinearScript',type='ScriptProgram',role='motorprogram',enabled=True,controls=script_controls,children=[]))
+        page.evaluate('(m)=>uiSmoke.mountTree(m)',root)
+        writes=page.evaluate('apiWrites.length')
+        page.locator('.tab[data-tab-mid=LinearScript]').click()
+        scard=page.locator('.card[data-module=LinearScript]')
+        assert scard.locator('.control-fileedit').is_hidden()
+        assert scard.locator('details[data-control-section=motion]').count()==1
+        assert scard.locator('details[data-control-section=diagnostics]').count()==1
+        assert scard.locator('details[open]').count()==0
+        scard.locator('details[data-control-section=motion] summary').click()
+        assert scard.locator('[data-key=scriptMaxMm] input').is_visible()
+        assert card.locator(':scope > .control-row[data-key=stop] button').is_visible()
+        assert page.evaluate('apiWrites.length')==writes
+        scard.locator('[data-key=start] button').click()
+        page.wait_for_function('apiWrites.some(w=>w.path==="/api/control" && JSON.parse(w.body).control==="start" && JSON.parse(w.body).module==="LinearScript")')
+        print('PASS: ScriptProgram nested tab, collapsible settings and editor, explicit start')
+        # The assignment picker offers only live, unconfirmed visible buttons to switches.
+        targets=dict(name='Target',type='Watchtower',role='kinematics',enabled=True,children=[],controls=[
+            dict(name='stop',type='button',value=0,live=True),
+            dict(name='home',type='button',value=0,live=True,confirm=True),
+            dict(name='plain',type='button',value=0),
+            dict(name='hidden',type='button',value=0,live=True,hidden=True),
+            dict(name='readonly',type='button',value=0,live=True,readonly=True),
+            dict(name='speed',type='uint8',value=20,min=1,max=100)])
+        targets['children']=[dict(name='Script',type='ScriptProgram',role='motorprogram',enabled=True,controls=[dict(name='start',type='button',value=0,live=True)],children=[])]
+        page.evaluate('(m)=>uiSmoke.mount(m)',targets)
+        for kind,expected in [('switch',{('Target','stop'),('Target','speed'),('Script','start')}),('encoder',{('Target','speed')}),('fader',{('Target','speed')})]:
+            assert {(x['module'],x['control']) for x in page.evaluate('(k)=>uiSmoke.targets(k)',kind)}==expected
+        print('PASS: live button assignment is switch-only; confirmed, hidden, readonly and ordinary buttons excluded')
         print('Page errors:',errors)
         assert not errors,errors
         browser.close()

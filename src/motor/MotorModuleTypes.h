@@ -17,6 +17,9 @@
 #include "motor/kinematics/layouts/WatchtowerLayout.h"
 #include "motor/kinematics/controllers/MasterSlave.h"
 #include "motor/kinematics/controllers/Watchtower.h"
+#include "motor/kinematics/programs/CrazyProgram.h"
+#include "motor/kinematics/programs/GravityProgram.h"
+#include "motor/kinematics/programs/ScriptProgram.h"
 
 namespace mm {
 inline void registerMotorModuleTypes() {
@@ -37,5 +40,8 @@ inline void registerMotorModuleTypes() {
     ModuleFactory::registerType<WatchtowerLayout>("ClockLayout");
     ModuleFactory::registerType<MasterSlave>("MasterSlave");
     ModuleFactory::registerType<Watchtower>("Watchtower");
+    ModuleFactory::registerType<CrazyProgram>("CrazyProgram");
+    ModuleFactory::registerType<GravityProgram>("GravityProgram");
+    ModuleFactory::registerType<ScriptProgram>("ScriptProgram");
 }
 } // namespace mm

@@ -16,7 +16,7 @@
 namespace mm {
 
 /// A module's role, which identifies its type without RTTI and drives the UI's rendering.
-enum class ModuleRole : uint8_t { Generic, Effect, Modifier, Driver, Layout, Layer, Service, DeviceGroup, MotorDriver, MotorLayout, MotorLayer, MotorEffects, KinematicsLayer, Kinematics, KinematicsLayout };
+enum class ModuleRole : uint8_t { Generic, Effect, Modifier, Driver, Layout, Layer, Service, DeviceGroup, MotorDriver, MotorLayout, MotorLayer, MotorEffects, KinematicsLayer, Kinematics, KinematicsLayout, MotorProgram };
 
 /// Which axes a module works in, so the layer can extrude lower-dimensional output across the rest.
 enum class Dim : uint8_t {
@@ -42,6 +42,7 @@ inline const char* roleName(ModuleRole role) {
         case ModuleRole::KinematicsLayer: return "kinematicslayer";
         case ModuleRole::Kinematics: return "kinematics";
         case ModuleRole::KinematicsLayout: return "kinematicslayout";
+        case ModuleRole::MotorProgram: return "motorprogram";
         default:                     return "generic";
     }
 }

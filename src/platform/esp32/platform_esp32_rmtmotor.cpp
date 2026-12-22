@@ -157,31 +157,6 @@ namespace mm {
             GPIO_IS_VALID_OUTPUT_GPIO(static_cast<gpio_num_t>(pin));
     }
 
-    uint32_t getProfileSpeedSquared(const MotorHandle& state, uint32_t stepIndex, uint32_t totalSteps) {
-
-        const uint32_t maxSpeedSquared = state.speed * state.speed;
-
-        const uint32_t startSpeed =
-            std::min(state.startSpeed, state.speed);
-
-        const uint32_t stepsRemaining = totalSteps - stepIndex;
-
-        const uint32_t accelerationSquared =
-            rampSpeedSquared(
-                startSpeed,
-                state.acceleration,
-                stepIndex,
-                maxSpeedSquared);
-
-        const uint32_t decelerationSquared =
-            rampSpeedSquared(
-                0,
-                state.deceleration,
-                stepsRemaining,
-                maxSpeedSquared);
-
-        return std::min(accelerationSquared, decelerationSquared);
-    }
 
     size_t RMT_ENCODER_FUNC_ATTR encodeStepStream(const void* data, size_t dataSize,
         size_t symbolsWritten, size_t symbolsFree, rmt_symbol_word_t* symbols, bool* done, void* arg) {
@@ -559,108 +534,7 @@ namespace mm {
 
 } // namespace
 
-uint32_t estimateProfileSteps(const MotorHandle& state, int64_t elapsedUs) {
 
-    const double distance = state.totalSteps;
-    const double cruiseSpeed = state.speed;
-
-    const double startSpeed =
-        std::min<double>(
-            state.motionConfig.startSpeed,
-            cruiseSpeed
-        );
-
-    const double acceleration =
-        std::max<double>(
-            1,
-            state.motionConfig.acceleration
-        );
-
-    const double deceleration =
-        std::max<double>(
-            1,
-            state.motionConfig.deceleration
-        );
-
-    if (distance <= 0 || elapsedUs <= 0) {
-        return 0;
-    }
-
-    double peakSpeedSquared = cruiseSpeed * cruiseSpeed;
-
-    double accelDistance =
-        (peakSpeedSquared - startSpeed * startSpeed) /
-        (2.0 * acceleration);
-
-    double decelDistance =
-        peakSpeedSquared / (2.0 * deceleration);
-
-    if (accelDistance + decelDistance > distance) {
-        peakSpeedSquared =
-            (2.0 * acceleration * deceleration * distance +
-             deceleration * startSpeed * startSpeed) /
-            (acceleration + deceleration);
-
-        peakSpeedSquared = std::min(
-            peakSpeedSquared,
-            cruiseSpeed * cruiseSpeed
-        );
-    }
-
-    const double peakSpeed = std::sqrt(peakSpeedSquared);
-
-    accelDistance =
-        (peakSpeedSquared - startSpeed * startSpeed) /
-        (2.0 * acceleration);
-
-    decelDistance =
-        peakSpeedSquared / (2.0 * deceleration);
-
-    const double cruiseDistance =
-        std::max(
-            0.0,
-            distance - accelDistance - decelDistance
-        );
-
-    const double accelTime =
-        (peakSpeed - startSpeed) / acceleration;
-
-    const double cruiseTime =
-        peakSpeed > 0
-            ? cruiseDistance / peakSpeed
-            : 0.0;
-
-    const double decelTime =
-        peakSpeed / deceleration;
-
-    const double elapsed =
-        elapsedUs / 1'000'000.0;
-
-    double position = 0.0;
-
-    if (elapsed <= accelTime) {
-        position =
-            startSpeed * elapsed +
-            0.5 * acceleration * elapsed * elapsed;
-    } else if (elapsed <= accelTime + cruiseTime) {
-        const double cruiseElapsed = elapsed - accelTime;
-
-        position =
-            accelDistance + peakSpeed * cruiseElapsed;
-    } else {
-        const double decelElapsed =
-            elapsed - accelTime - cruiseTime;
-
-        position =
-            accelDistance + cruiseDistance +
-            peakSpeed * decelElapsed -
-            0.5 * deceleration * decelElapsed * decelElapsed;
-    }
-
-    position = std::clamp(position, 0.0, distance);
-
-    return static_cast<uint32_t>(position);
-}
 
 bool Esp32RmtMotorBackend::init( const MotorConfig& config, void*& outHandle) {
 

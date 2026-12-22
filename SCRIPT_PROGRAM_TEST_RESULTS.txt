@@ -1,0 +1,102 @@
+Native regression tests (GCC 14.2.0, C++20):
+PASS: syntax check with motors enabled (HTTP UI assets stubbed)
+PASS: syntax check with motors disabled
+32 existing planner cases passed
+PASS: harmonic curve, symmetry, acceleration envelope, exact endpoint, integrated duration 6.22167 s
+PASS: harmonic stop, cruise reduction and ordinary/continuous profile isolation
+PASS: fixed point overflow boundary and short moves
+PASS: non-wired service cannot replace the boot singleton
+MotorService: motor 1 registered with backend 0
+MotorService: motor 2 registered with backend 1
+MotorService: motor 3 registered with backend 0
+PASS: factory, root roles, mixed backend registration
+state document: configuration locked at MotorDrivers.H.stepPin, skipped
+PASS: active-motion locks: control, live/stored document, disable, rename, delete, retype, replace; live speed allowed
+PASS: rotary move and dirty hook
+MotorService: motor 4 registered with backend 0
+MotorService: motor 5 registered with backend 0
+MotorService: motor 6 registered with backend 0
+MotorService: motor 7 registered with backend 0
+MotorService: motor 8 registered with backend 0
+MotorService: motor 9 registered with backend 1
+MotorService: motor 10 registered with backend 1
+MotorService: motor 11 registered with backend 1
+MotorService: motor 12 registered with backend 1
+MotorService: motor 13 registered with backend 1
+PASS: rotary fractional gear ratio, legacy calibration, inversion for both simulated backends, invalid ratio, re-reference and no-op prepare
+PASS: idle rename preserves physical reference and registration
+PASS: idle rebase preserves physical angle and motion completion
+PASS: child role, add/enable without auto-start, queued start cancellation and conflicting requests
+PASS: three independent axes, ownership and normal tracking
+PASS: crazy movements in both directions and automatic return
+PASS: 12 simulated hours in normal mode, 289 dirty notifications
+PASS: stop prevents automatic restart
+PASS: ScriptProgram native sweep, unwrapped rotary targets, three axes, configuration lock and natural completion
+PASS: ScriptProgram harmonic mode, idle dial, controlled reload, unrelated file and excessive delta rejection
+PASS: ScriptProgram invalid speed, duration, missing entry and syntax rejection
+PASS: MoonLive native damping at four settings, both signs, nonlinear period and capped profiles
+PASS: legacy Gravity script ABI and damping values preserved
+PASS: live damping takes effect on both next swings without retargeting the active move
+PASS: settled program keeps global configuration, rename and deletion locked
+PASS: first swing through bottom, both directions, damped settlement, stationary dial and hold
+PASS: controlled return to normal during gravity swing
+PASS: reload while active, unrelated script edit, invalid target and failed compile
+PASS: executable memory failure, recovery and explicit gravity stop
+PASS: direct child-program handoff stops previous IDs before starting new program
+PASS: idle Crazy pause stays locked; layer stop cancels program without restart
+PASS: stopped child rename, add and removal without motor movement
+PASS: stored child settings round-trip without saving an active program or auto-starting
+PASS: kinematic driver reference follows rename
+MotorService: motor 14 registered with backend 0
+MotorService: motor 15 registered with backend 1
+MotorService: motor 16 registered with backend 0
+PASS: service disable/re-enable releases and restores hardware handles
+MotorService: motor 17 registered with backend 0
+MotorService: motor 18 registered with backend 1
+PASS: linear soft limits and inward movement
+PASS: MasterSlave coordinated forward/reverse with opposite directions
+PASS: linear Gravity shared range, negative ratio and offset, harmonic pair, live damping and settled lock
+PASS: linear Crazy starts from settled Gravity, bounded target, paused lock and layer stop
+PASS: linear Crazy duration stops rather than returning to a clock mode
+PASS: ScriptProgram on MasterSlave: six paired moves with negative ratio and offset
+PASS: ScriptProgram shared soft limit and all eight ABI slots checked through native script
+PASS: ScriptProgram timeout during pause stops without restarting
+PASS: ScriptProgram linear bounds rejection and paired harmonic execution
+PASS: positive ratio and offset, active program handoff and explicit stop without restart
+PASS: abort invalidates both axis references
+MotorService: motor 19 registered with backend 0
+MotorService: motor 20 registered with backend 0
+MotorService: motor 21 registered with backend 1
+PASS: raw limit input blocks finite and continuous travel toward switch, allows retreat, aborts and invalidates reference
+PASS: negative homing from asserted switch: backoff, stable release, slow approach and reference
+PASS: positive active-high search and homing on simulated MCPWM backend
+PASS: bounded missing-switch search, stuck switch, stop and abort leave position unknown
+PASS: continuous rotary index ignores ordinary movement and references only in homing
+MotorService: motor 22 registered with backend 1
+PASS: motor GPIO conflict rejected and recovered
+MotorService: motor 23 registered with backend 0
+MotorService: motor 24 registered with backend 0
+PASS: homing rejects pending calibration changes
+PASS: claimed-axis homing refused and limit hit aborts coordinated peer
+PASS: physical limit hit during linear Gravity aborts peer and cancels program
+MotorService: motor 25 registered with backend 0
+MotorService: motor 26 registered with backend 0
+PASS: restricted rotary selects end switches instead of continuous index
+PASS: scheduler shutdown releases every backend handle
+
+Chromium browser tests (mock API):
+PASS: five collapsed groups, all controls rendered once, stop and abort dispatch their original API commands
+PASS: live values update without replacing editor or group DOM
+PASS: editor collapse and reopen retain unsaved text, even when save fails
+PASS: disclosure state survives card rebuild
+PASS: saved disclosure state restored in a fresh page
+PASS: disclosure state follows module rename
+PASS: parent main controls remain visible if future child roles are accepted
+PASS: unknown controls remain visible; hidden-flag schema changes remove empty groups and converge
+PASS: ordinary leaf rendering unchanged; editor toggle available generically
+PASS: editor toolbar fits narrow cards
+PASS: nested program tabs show only one child, do not start motion, and leave parent stop/abort visible
+PASS: explicit start addresses the selected child; script disclosure survives nested tab changes
+PASS: MasterSlave tabs, common range, collapsed manual controls and linear Gravity start dispatch
+PASS: ScriptProgram nested tab, collapsible settings and editor, explicit start
+Page errors: []

@@ -6,20 +6,22 @@ MoonLightMotor is an extension of [MoonLight](https://github.com/MoonModules/Moo
 
 The goal is to support kinetic light installations, moving sculptures, mechanical displays and synchronized mechanisms without creating a separate motor-control application.
 
-> **Development status (2026-12-20):** The motor extension has been migrated to the December 2026 MoonLight development source tree following the 7.0 release. The first migrated firmware test on ESP32-S3 with ESP-IDF 6.1 was successful. MoonLive lighting scripts have been loaded and executed during motor operation, and the first scripted Watchtower Gravity effect has run on hardware. The pre-migration firmware completed a 12-hour Watchtower hardware run without reported errors. Rotary calibration, physical end switches and independent homing are implemented and have passed native regression tests; hardware validation of the latest changes is pending.
+> **Development status (2026-12-22):** The motor extension runs on ESP32-S3 with ESP-IDF 6.1 and the MoonLight development source tree following the 7.0 release. The migrated firmware, simultaneous MoonLive lighting scripts and motor operation, the Watchtower Gravity effect, child MotorPrograms and ScriptProgram execution have been tested successfully on hardware. The pre-migration watchtower completed a 12-hour hardware run without reported errors. Homing, refined harmonic profiles, shared MasterSlave programs and live control-surface button assignments have native regression coverage; detailed hardware verification of these individual features remains a separate task.
 
 ## Motor features
 
 | Area | Features |
 | --- | --- |
 | Motor drivers | STEP/DIR control using RMT or MCPWM; PCNT pulse counting; configurable microsteps, steps per revolution, speed and acceleration |
-| Motion planning | Finite and continuous step-space movements, acceleration/deceleration profiles, live cruise-speed changes, controlled stop and abort |
+| Motion planning | Finite and continuous step-space movements, conventional and harmonic velocity profiles, live cruise-speed changes, controlled stop and abort |
 | Physical layouts | Linear axes in millimetres; restricted or continuous rotary axes in degrees; fractional rotary gear ratio, direction inversion and software travel limits |
 | Position management | Manual referencing, independent automatic homing, position validity, persistent snapshots and idle service-position rebasing for continuous rotary axes |
 | Physical switches | Configurable minimum/maximum limits, continuous rotary index, input polarity and pull resistors, directional blocking and active-motion abort |
 | Motor effects | Jog and run effects with exclusive driver assignments |
 | Kinematics | Two-axis MasterSlave coupling, coordinated motion profiles, manual resynchronization and three-axis Watchtower control |
-| Motor scripting | MoonLive turning-point and timing scripts for Watchtower Gravity; native motion execution with registered limits and ownership checks |
+| Motor programs | Reusable CrazyProgram, GravityProgram and ScriptProgram children of Watchtower and MasterSlave; explicit activation and controlled transitions |
+| Motor scripting | MoonLive turning-point and timing scripts for Gravity, plus custom finite-move sequences using ScriptProgram; native execution with limits and ownership checks |
+| User interface | Nested program tabs, collapsible control groups, minimizable script editor, live command buttons assignable to ControlModule switches |
 | Framework integration | Module ownership, motion-time configuration protection, reference updates on rename and lifecycle-aware hardware cleanup |
 
 PCNT monitors generated step pulses, not actual shaft position. Encoder-based mechanical feedback is not implemented. Physical limit detection is scheduler-polled software protection, not a safety-rated hardware stop. Homing is currently performed on one independent, unassigned driver at a time.
@@ -29,7 +31,7 @@ PCNT monitors generated step pulses, not actual shaft position. Encoder-based me
 The motor extension follows MoonLight's existing module architecture. Physical calibration, pulse generation, motion planning and application-specific kinematics are kept separate.
 
 ```text
-Motor effects / kinematics controllers
+Motor effects / kinematics controllers ← MotorProgram move requests
                  │
          MotorDriverBase
           │             │
@@ -66,7 +68,13 @@ MotorEffects
 Kinematics
 └── KinLayer
     ├── MasterSlave
+    │   ├── CrazyProgram
+    │   ├── GravityProgram
+    │   └── ScriptProgram
     └── Watchtower
+        ├── CrazyProgram
+        ├── GravityProgram
+        └── ScriptProgram
 ```
 
 ## Build and installation
@@ -92,7 +100,7 @@ Adjust the serial port for your hardware. The upstream MoonLight web installer a
 
 **Flash capacity:** The integrated firmware exceeded the original 1,856 KiB OTA slots (the observed binary was approximately 2.4 MiB). Use an appropriate partition table for your actual flash capacity. An 8 MiB or larger device with sufficiently large OTA slots is recommended; a 4 MiB device can use a suitably sized single application partition at the cost of standard dual-slot OTA updates. Back up configuration data before changing partitions and flash the complete image set, not just the application.
 
-The ESP-IDF 6.1 compatibility changes also cover executable heap allocation and the ESP32-S3 LCD_CAM/GDMA APIs. MoonLive native script execution requires executable heap memory. Lighting scripts have been verified during motor operation, and the first scripted motor effect has also been tested on hardware. Builds that prohibit executable heap memory retain ordinary compiled motor and lighting control but cannot execute native MoonLive scripts. Use trusted scripts only; MoonLive is not a security sandbox.
+The ESP-IDF 6.1 compatibility changes also cover executable heap allocation and the ESP32-S3 LCD_CAM/GDMA APIs. MoonLive native script execution requires executable heap memory. Lighting scripts have been verified during motor operation, and scripted motor programs have also been tested on hardware. Builds that prohibit executable heap memory retain ordinary compiled motor and lighting control but cannot execute native MoonLive scripts. Use trusted scripts only; MoonLive is not a security sandbox.
 
 ## Getting started with a motor
 
@@ -175,14 +183,11 @@ Switch-state qualification uses 30 ms of stable samples with a 500 ms timeout. E
 
 Create an `MSLayout`, set its ratio and offset, and assign it to a `KinLayer` containing `MasterSlave`. Assign two distinct, referenced linear motor drivers. Coordinated finite movements use proportional motion profiles; `resync` can align the slave to the master while stationary. Negative ratios support opposite directions.
 
+Programs see one logical master axis in millimetres. MasterSlave derives the slave target as `slave = ratio * master + offset`. The `commonTravelMm` display is the intersection of the master's soft limits and the inverse-transformed slave limits, including step margins. A program's moves are executed using synchronized profiles; incompatible moves are rejected rather than intentionally desynchronizing the axes. Both axes must be referenced and aligned before starting a program. Disable other controllers under the same `KinLayer`.
+
 ### Watchtower
 
-Watchtower is a three-axis mechanical clock with independent hour hand, minute hand and rotating dial.
-
-- **Normal mode:** shows the current manually synchronized time, with the dial parked at zero and independent angular corrections for the hands.
-- **Crazy mode:** each axis performs random bidirectional movements at configurable speeds and distances, with configurable pauses and an optional performance duration.
-- **Gravity mode:** MoonLive scripts simulate a mechanical failure, swinging the hour and minute hands around a fixed downward orientation while leaving the dial stationary.
-- **Return to normal:** decelerates the axes and uses shortest-path angular repositioning to recover the current time without unwinding previous turns.
+Watchtower is a three-axis mechanical clock with independent hour hand, minute hand and rotating dial. Normal operation shows the manually synchronized time, with the dial parked at zero and independent angular corrections for the hands. Add motion programs as child modules to run kinetic performances. Press `normal` to stop the selected program and restore the clock using shortest-path angular repositioning without unwinding previous turns.
 
 Create three continuous `RotaryLayout` instances and three assigned drivers. Reference all axes at the 12 o'clock position, with positive rotation clockwise viewed from the front. Use `invertDirection` to correct electrical direction if needed. Index homing can establish these references before assigning the axes to Watchtower. Create a `ClockLayout`, select it in a `KinLayer`, and assign the drivers in this order:
 
@@ -192,60 +197,165 @@ Create three continuous `RotaryLayout` instances and three assigned drivers. Ref
 | `slaveDriver` | Minute hand |
 | `thirdDriver` | Dial |
 
-Add a `Watchtower` controller. Set `hours` and `minutes`, then press `syncTime` to begin normal operation. Use `crazy` for a performance and `normal` to return. `crazyDurationSec` sets automatic return (zero means unlimited). Use `stop` to halt automatic movement, or `abort` to cancel motion and require position recovery as needed.
+Add a `Watchtower` controller. Set `hours` and `minutes`, then press `syncTime` to begin normal operation. The clock uses monotonic elapsed time and keeps advancing during programs and stops. Synchronization is manual after reboot; NTP and local-time integration are planned. Continuous rotary positions are checkpointed at reduced frequency (five minutes per axis when eligible) to reduce flash wear.
 
-The clock uses monotonic elapsed time and keeps advancing during crazy mode, Gravity and stops. Synchronization is manual after reboot; NTP and local-time integration are planned. Continuous rotary positions are checkpointed at reduced frequency (five minutes per axis when eligible) to reduce flash wear.
+## MotorPrograms
 
-#### Scripted Gravity effect
+`MotorProgramBase` defines a common lifecycle and finite-move request interface. Programs receive logical axis snapshots (position, resolution, idle state, time and limits) and propose movements. Watchtower executes three independent rotary axes; MasterSlave executes one virtual linear axis through two coordinated motors. The host retains driver ownership, motion IDs, validation, fault handling and transitions. Programs do not receive direct access to hardware handles.
 
-Gravity is the first MoonLive motor scripting binding. It is an operating mode of Watchtower, not a separate effect competing for driver ownership. The script calculates successive turning points and nominal swing durations; the native controller executes bounded finite moves using the existing planner, motor limits and completion tracking.
+Add `CrazyProgram`, `GravityProgram` or `ScriptProgram` as a child of either controller. Multiple instances with unique names can store different performances. Selecting a child tab or enabling a program does not start motion; press its `start` button explicitly. Only one program per controller runs at a time. Switching programs requests a controlled stop before starting the next. Parent or layer Stop cancels the program, including idle pauses and settled Gravity poses; Abort requests cancellation and reference recovery as needed. Configuration remains locked while a program is active, including pauses. The Gravity damping control is an allowed runtime parameter.
 
-Select or create `Gravity.mls` with the `gravityScript` file picker, or copy the [example script](examples/moonlive/Gravity.mls) to `/moonlive/Gravity.mls` on the device and select it. Press `gravity` to stop clock tracking and start the performance. Both hands swing independently, settle at the tower-relative center of gravity and hold position. The dial remains at its post-stop angle. Press `normal` to recover the current time.
+### CrazyProgram
+
+Crazy generates randomized bidirectional finite moves with independent timing on Watchtower and coordinated bounded master targets on MasterSlave. The available travel limits constrain linear moves.
 
 | Control | Default | Description |
 | --- | ---: | --- |
-| `gravityCenterDeg` | 180 | Tower-relative equilibrium angle |
-| `gravityDamping` | 72 | Intended amplitude retention per half swing, percent |
-| `gravityHourMs` | 1800 | Nominal hour-hand half-swing duration, ms |
-| `gravityMinuteMs` | 2400 | Nominal minute-hand half-swing duration, ms |
+| `crazySpeedPercent` | 80 | Maximum randomized speed percentage |
+| `crazyMinDegrees`, `crazyMaxDegrees` | 90 / 1080 | Rotary movement distance |
+| `crazyMinMm`, `crazyMaxMm` | 1 / 10 | Linear movement distance |
+| `crazyPauseMs` | 200 | Pause after a completed move |
+| `crazyDurationSec` | 0 | Performance time limit; zero means unlimited |
 
-The script exports `int nextAngle()` (signed centidegrees from equilibrium) and `int swingMs()` (nominal duration in milliseconds). Its read-only inputs are `axis`, `displacement`, `damping`, `hourHalfMs`, `minuteHalfMs` and `swingIndex`. The binding rejects invalid turning points and durations; direct motor and GPIO commands are not exposed by this interface. The full script contract is described in [WATCHTOWER_GRAVITY.md](WATCHTOWER_GRAVITY.md).
+On timeout, Watchtower returns to the current time if synchronized (otherwise stops); MasterSlave stops.
 
-**Known issue:** changing `gravityDamping` currently has no observable effect on the tested hardware. The first scripted motion test was otherwise successful. The triangular velocity approximation is also not a fully natural pendulum trajectory. Correcting the damping control and improving the velocity profile are planned together. Actual swing duration is limited by the physical motor configuration and backend.
+### GravityProgram
+
+Gravity uses MoonLive to select successive turning points and nominal swing durations. The native implementation supplies a recommended damped target and uses harmonic velocity profiles with configured motor limits. The rotary version simulates a mechanical failure of the clock: both hands swing independently towards a tower-relative equilibrium, leaving the dial stationary. The linear version resembles a damped spring around a chosen master position; the slave follows the transformed trajectory. A linear center outside `commonTravelMm` is rejected, and an overshoot is clipped to the common range.
+
+| Control | Default | Description |
+| --- | ---: | --- |
+| `gravityCenterDeg` | 180 | Tower-relative rotary equilibrium |
+| `gravityCenterMm` | 0 | Linear master equilibrium in whole mm, inside common limits |
+| `gravityDamping` | 72 | Retained amplitude per half swing (10–90%); lower means stronger damping |
+| `gravityHourMs` | 1800 | Rotary hour-hand small-amplitude half-period |
+| `gravityMinuteMs` | 2400 | Rotary minute-hand small-amplitude half-period |
+| `gravityHalfMs` | 1800 | Linear nominal half-period |
+| `gravityScript` | select file | MoonLive script |
+
+Create/select the refined [Gravity.mls](examples/moonlive/Gravity.mls) using `gravityScript` (or upload to `/moonlive/Gravity.mls`):
+
+```cpp
+class Gravity {
+    int nextAngle() { return dampedAngle; }
+    int swingMs() { return halfPeriodMs; }
+}
+```
+
+The eight read-only inputs are `axis`, `displacement`, `damping`, `hourHalfMs`, `minuteHalfMs`, `swingIndex`, `dampedAngle` and `halfPeriodMs`. Displacement/turning points are in hundredths of a degree or mm. The rotary half-period increases with amplitude; the linear version uses a constant nominal half-period. Damping changes apply to the next swing, not the current move. The earlier damping issue has been addressed with live update permission, native recommended turning points and diagnostics; physical damping behavior should still be checked on the actual mechanism. Flashing does not replace an older saved Gravity script: update the file separately if it predates the refinement. The model approximates a pendulum rather than integrating the exact damped equations; actual timing depends on step resolution and motor limits. Gravity holds its settled pose until explicitly stopped or switched.
+
+### ScriptProgram
+
+`ScriptProgram` lets users create custom kinetic performances without compiling another C++ module. Create a script using `motionScript` (the new-file template is Sweep), or upload [Sweep.mls](examples/moonlive/Sweep.mls) to `/moonlive/Sweep.mls`. Reference the axes, set conservative limits, configure the child, then press `start`. The same script can work on both controllers.
+
+```cpp
+class Sweep {
+    int nextDelta() {
+        if (moveIndex >= 6) { return 0; }
+        int distance = 3000;
+        if (linear == 1) { distance = 300; }
+        if (mod(moveIndex + axis, 2) == 0) {
+            if (maxDelta >= distance) { return distance; }
+            return max(-distance, minDelta);
+        }
+        if (minDelta <= -distance) { return -distance; }
+        return min(distance, maxDelta);
+    }
+    int moveSpeed() { return 20; }
+    int moveMs() { return 0; }
+}
+```
+
+| Entry point | Meaning |
+| --- | --- |
+| `nextDelta()` | Signed relative move in hundredths of a degree or mm; zero settles this axis for the run |
+| `moveSpeed()` | 1–100% speed for conventional moves |
+| `moveMs()` | 0 for conventional profile, or 250–10000 ms requested harmonic duration; ignores `moveSpeed()` for timed moves |
+
+| Read-only variable | Meaning |
+| --- | --- |
+| `axis` | 0 master on MasterSlave; 0 hour, 1 minute, 2 dial on Watchtower |
+| `axisCount` | 1 or 3 |
+| `linear` | 1 for linear, 0 for rotary |
+| `position` | Hundredths of a mm, or normalized hundredths of a degree (0–35999) |
+| `minDelta`, `maxDelta` | Allowed signed relative movement bounds, in hundredths of the logical unit |
+| `moveIndex` | Accepted moves on the logical axis in this run, starting at zero |
+| `elapsedMs` | Monotonic time since program activation, in milliseconds |
+
+The rotary host preserves unwrapped positions internally, so a full turn is possible if within the configured movement cap. Invalid requests, including moves beyond shared linear soft limits or below step resolution, are rejected. Requested durations are not guaranteed: native speed and acceleration limits and minimum pulse frequencies take precedence. `nextDelta() == 0` is completion for that axis, not a pause. When all axes settle or the time limit expires, Watchtower returns to normal if synchronized and MasterSlave stops.
+
+| Control | Default | Description |
+| --- | ---: | --- |
+| `scriptMaxDegrees` | 90 | Rotary per-move travel cap |
+| `scriptMaxMm` | 10 | Linear per-move travel cap |
+| `scriptPauseMs` | 200 | Pause after completed moves |
+| `scriptDurationSec` | 20 | Performance time limit; zero disables timer |
+
+Saving the currently selected running script requests a controlled stop before recompilation; restart explicitly. Use `moveIndex` for per-run state (script member variables may persist across starts). The native runtime is not sandboxed. Script-defined UI controls, cross-axis reads and synchronized multi-axis movement requests are not implemented yet. See [ScriptProgram notes](SCRIPT_PROGRAM_UPDATE.md) for the complete script contract.
+
+### UI and control surfaces
+
+The web UI keeps the parent controller's Stop and Abort commands visible, with manual movement, time synchronization, program parameters and diagnostics in collapsible groups. Nested program tabs display only the chosen child. File editors can be minimized independently; the existing larger editor view remains available. Collapsing a mounted editor preserves its text; save edits before switching tabs or rebuilding cards.
+
+Motor command buttons are live controls (`controls_.setLive()`), so command writes themselves do not schedule configuration saves. Explicit reference updates and position checkpoints retain their own persistence behavior. The ControlModule assignment picker offers visible, unconfirmed live buttons to **switches only**, not faders or encoders. Use the link/assign mode in the Control card, select a switch, then choose the target module and command. Example bindings (adapt module names):
+
+| Switch | Target |
+| --- | --- |
+| 2 | `Crazy.start` |
+| 3 | `Gravity.start` |
+| 4 | `Sweep.start` |
+| 5 | `Tower.normal` |
+| 6 | `Tower.stop` |
+| 7 | `Tower.abort` |
+
+A switch's on write triggers its button; its off write is ignored. On a latching switch, switch off and on again for another invocation. This is a command trigger, not a maintained indication of program state. Use `activeProgram` and the controller status to check execution. Confirmed homing and manual reference buttons are deliberately not offered by the one-press assignment picker. Direct API calls and previously hand-edited assignments are not a security boundary; maintain independent safety protection. Existing motion validation and configuration locks continue to apply to mapped commands. No control values have been changed from persistent to live other than button actions.
+
+### Migrating legacy Watchtower configurations
+
+Older Watchtower configurations stored Crazy and Gravity parameters directly on the controller. Back up `/.config/Kinematics.json` and scripts before migrating. Use the included migration helper if these parameters have not already been moved to child programs:
+
+```sh
+python3 src/motor/migrate_watchtower_programs.py backup/Kinematics.json migrated/Kinematics.json
+```
+
+Create the output directory first. The helper does not overwrite the input and refuses conflicting existing program settings; upload the migrated document after flashing. Alternatively, add the child modules and configure them manually. Existing child-program configurations need no migration for ScriptProgram or live buttons. Use globally unique names for all module instances.
 
 ## Tests and development status
 
-Run the native regression suite from the repository root with a compatible C++20 compiler (tested with GCC 14):
+Run the native regression suite from the repository root with a compatible C++20 compiler (tested with GCC 14.2):
 
 ```sh
 bash src/tests/run_motor_smoke.sh
+python3 src/tests/watchtower_migration_smoke.py
+python3 src/tests/watchtower_ui_smoke.py
 ```
 
-The latest supplied native test log records 32 passing motion-planner cases and 33 passing integration/syntax checks. The integration harness exercises the actual scheduler, motor classes, simulated GPIO inputs and simulated backends, plus MoonLive native script compilation/execution on x86-64. Coverage includes configuration protection, mixed-backend registration, fractional calibration and inversion, position rebasing, MasterSlave peer stopping, Watchtower normal/crazy/Gravity modes, 12-hour accelerated clock simulation, homing from active and released switches, missing/stuck switches, restricted rotary limits and continuous rotary index referencing.
+The browser suite requires Python Playwright and Chromium. The latest run recorded **32 existing planner cases, 58 native PASS check groups and 15 Chromium UI checks**, including a 12-hour accelerated clock simulation, homing and switch faults, calibration and rebasing, shared program execution, real MoonLive x86-64 native compilation, and real ControlModule switch-driven Start/Stop. Migration tests also passed. The native harness simulates GPIO, filesystem and motor backends; browser tests use mocked API responses. The HTTP syntax check uses a temporary generated UI asset declaration. These tests do not establish physical pulse timing, stopping distance, peripheral contention, actual flash-write counts or live device UI operation.
 
-Test logs and implementation notes: [migration](MOTOR_TEST_RESULTS.txt), [Gravity](GRAVITY_TEST_RESULTS.txt), [rotary calibration](ROTARY_CALIBRATION_TEST_RESULTS.txt), [homing](MOTOR_HOMING_TEST_RESULTS.txt), [integration](MOTOR_INTEGRATION.md).
-
-Native tests do not exercise physical pulse timing, mechanical motion, peripheral contention or real flash writes.
+See [live control test results](MOTOR_LIVE_CONTROL_TEST_RESULTS.txt), [ScriptProgram](SCRIPT_PROGRAM_TEST_RESULTS.txt), [MasterSlave programs](MASTER_SLAVE_PROGRAMS_TEST_RESULTS.txt), [MotorPrograms](MOTOR_PROGRAM_TEST_RESULTS.txt), [Gravity refinement](GRAVITY_REFINEMENT_TEST_RESULTS.txt), [homing](MOTOR_HOMING_TEST_RESULTS.txt) and [integration](MOTOR_INTEGRATION.md).
 
 | Functionality | Verification status |
 | --- | --- |
 | Pre-migration Watchtower | 12-hour hardware run passed |
 | Migrated firmware on ESP32-S3 / ESP-IDF 6.1 | First hardware test passed |
-| MoonLive lighting scripts during motor operation | Hardware test passed |
-| Watchtower Gravity | First hardware test passed; damping control issue open |
-| Fractional rotary calibration and DIR inversion | Native tests passed; hardware verification of latest update pending |
-| Physical end switches and independent homing | Native tests passed; firmware build and hardware verification pending |
+| MoonLive lighting scripts during motor operation | Hardware tested |
+| Scripted Watchtower Gravity | Initial hardware test passed; refined damping and timing have native regression coverage |
+| Collapsible controls and nested MotorPrograms | User-reported successful testing |
+| ScriptProgram execution | User-reported hardware test passed |
+| Shared MasterSlave programs | Native tests passed; separate detailed hardware coverage not reported |
+| Rotary calibration, physical end switches, independent homing | Native tests passed; detailed hardware verification not reported |
+| ControlModule live button assignment | Native and offline browser tests passed; device testing pending |
 | Extended combined operation after migration | Pending |
 
-Before deploying the homing update, verify switch polarity and directional blocking with the motor stationary, then test low-speed limit hits, retreat, homing from both switch states, missing/stuck switches, stop/abort, index crossings during ordinary rotation and homing repeatability. Repeat for both RMT and MCPWM. Do not treat simulated tests as verification of physical stopping distance.
+Verify the physical switch polarity and directional blocking with the motor stationary before attempting low-speed limit hits, retreat, homing, missing/stuck switches, stop/abort and repeatability. Verify index crossings during ordinary rotary motion. Repeat for both RMT and MCPWM. Before relying on control-surface assignments, test each Start, Stop and Abort at low speed and verify no action occurs on release. Do not treat simulated tests as verification of physical stopping distance.
 
 ### Roadmap
 
-- Validate rotary calibration, physical end switches and homing on both hardware backends; repeat extended-duration and combined lighting/motion tests.
-- Implement coordinated homing for kinematics controllers, then automatic Watchtower startup with index referencing.
-- Fix Gravity damping and improve pendulum velocity profiles and amplitude-dependent timing.
+- Complete hardware regression for homing, calibration, shared linear programs, live surface commands and combined lighting/motion operation.
+- Implement coordinated homing for kinematics controllers and automatic Watchtower startup with index referencing.
 - Integrate NTP/system time, timezone and daylight-saving handling into Watchtower.
-- Add encoder-based shaft position feedback, more advanced multi-axis motion planning, motion queues and additional scripted kinetic effects.
+- Add script-defined UI controls, cross-axis scripting and more expressive motion programs.
+- Add encoder-based shaft position feedback, more advanced multi-axis motion planning and motion queues.
 
 ## Upstream MoonLight
 

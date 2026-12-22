@@ -54,6 +54,7 @@ public:
         controls_.addSelect("layout", layoutSelection_, layoutOptions_, layoutOptionCount_);
 
         controls_.addButton("stop");
+        controls_.setLive(controls_.count() - 1);
 
         controls_.addReadOnly("masterPositionMm", axes_[0].positionText, sizeof(axes_[0].positionText));
 
@@ -131,6 +132,12 @@ public:
                 selectLayout();
 
             } else if (std::strcmp(name, "stop") == 0) {
+                // Stop controllers as well as pulses: a program may be between moves.
+                for (uint8_t i = 0; i < childCount(); ++i) {
+                    auto* controller = child(i);
+                    if (controller->role() == ModuleRole::Kinematics && controller->effectivelyEnabled())
+                        controller->onControlChanged("stop");
+                }
                 stopMotion();
             }
         }

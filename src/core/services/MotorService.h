@@ -4,6 +4,7 @@
 
 #include "core/module/MoonModule.h"
 #include "motor/util/MotorSwitches.h"
+#include "motor/util/MotorProgramLock.h"
 
 
 namespace mm {    
@@ -179,7 +180,7 @@ bool run(
         bool anyMotionActive() const;
 
         bool allowsMutation(const MoonModule&, const char*) const override {
-            return !anyMotionActive();
+            return !anyMotionActive() && !MotorProgramLock::held();
         }
 
 bool getMotionCompletion(

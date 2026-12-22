@@ -495,6 +495,7 @@ void writeControlMetadata(JsonSink& sink, const ControlDescriptor& c) {
         // A button that cannot be undone asks for a second press.
         case ControlType::Button:
             if (c.aux) sink.append(",\"confirm\":true");
+            if (c.live) sink.append(",\"live\":true");  // opt in to surface switch assignment
             return;
         // Where the module keeps its files, and which of them to offer. Both borrowed from the module (addFilePath), so the UI can list a directory without knowing what lives there.
         case ControlType::FilePath: {

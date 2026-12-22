@@ -18,10 +18,13 @@ public:
         controls_.addControl("speedMmPerSec", speedMmPerSec_, 1, 255);
 
         controls_.addButton("forward");
+        controls_.setLive(controls_.count() - 1);
 
         controls_.addButton("reverse");
+        controls_.setLive(controls_.count() - 1);
 
         controls_.addButton("stop");
+        controls_.setLive(controls_.count() - 1);
 
         controls_.addReadOnly("status", statusText_, sizeof(statusText_));
     }

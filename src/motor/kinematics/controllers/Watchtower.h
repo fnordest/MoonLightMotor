@@ -4,8 +4,9 @@
 #include "motor/kinematics/layouts/WatchtowerLayout.h"
 #include "motor/kinematics/CoordinatedMotionPlanner.h"
 #include "platform/platform_clock.h"
-#include "motor/util/MotorPlatform.h"
-#include "motor/moonlive/MoonLiveMotorSwing.h"
+#include "motor/kinematics/programs/MotorProgramBase.h"
+#include "motor/kinematics/programs/MotorProgramMotion.h"
+#include "motor/util/MotorProgramLock.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -14,7 +15,7 @@
 namespace mm {
 
 /// Three independent rotary axes. Time is monotonic and independent of motion mode.
-/// Normal tracking uses finite corrections; crazy mode schedules independent finite moves.
+/// Clock tracking and execution host for interchangeable finite-move programs.
 class Watchtower : public KinematicsBase {
 public:
     void onModuleRenamed(const char* from, const char* to) override {
@@ -24,76 +25,24 @@ public:
 
     const char* tags() const override { return "🕒"; }
 
+    const char* acceptsChildRoles() const override { return "motorprogram"; }
+
     void defineControls() override {
         controls_.addControl("hours", hours_, 0, 23);
         controls_.addControl("minutes", minutes_, 0, 59);
         controls_.addButton("syncTime");
-        controls_.addControl("crazySpeedPercent", crazySpeed_, 10, 100);
-        controls_.addControl("crazyMinDegrees", crazyMinDegrees_, 1, 3600);
-        controls_.setNumberField(controls_.count() - 1);
-        controls_.addControl("crazyMaxDegrees", crazyMaxDegrees_, 1, 3600);
-        controls_.setNumberField(controls_.count() - 1);
-        controls_.addControl("crazyPauseMs", crazyPauseMs_, 0, 5000);
-        controls_.setNumberField(controls_.count() - 1);
-        controls_.addControl("crazyDurationSec", crazyDurationSec_, 0, 3600);
-        controls_.setNumberField(controls_.count() - 1);
+        controls_.setLive(controls_.count() - 1);
         controls_.addControl("returnSpeedPercent", returnSpeed_, 10, 100);
-        controls_.addFilePath("gravityScript", gravityScript_.buffer(), gravityScript_.bufferSize(), moonlive::kGravityPick);
-        controls_.addControl("gravityCenterDeg", gravityCenterDeg_, 0, 359);
-        controls_.setNumberField(controls_.count() - 1);
-        controls_.addControl("gravityDamping", gravityDamping_, 10, 90);
-        controls_.addReadOnly("gravityHourSwing", gravitySwingText_[0], sizeof(gravitySwingText_[0]));
-        controls_.addReadOnly("gravityMinuteSwing", gravitySwingText_[1], sizeof(gravitySwingText_[1]));
-        controls_.addControl("gravityHourMs", gravityHourMs_, 250, 10000);
-        controls_.setNumberField(controls_.count() - 1);
-        controls_.addControl("gravityMinuteMs", gravityMinuteMs_, 250, 10000);
-        controls_.setNumberField(controls_.count() - 1);
-        controls_.addButton("gravity");
         controls_.addButton("normal");
-        controls_.addButton("crazy");
+        controls_.setLive(controls_.count() - 1);
         controls_.addButton("stop");
+        controls_.setLive(controls_.count() - 1);
         controls_.addButton("abort");
+        controls_.setLive(controls_.count() - 1);
         controls_.addReadOnly("clock", clockText_, sizeof(clockText_));
         controls_.addReadOnly("status", statusText_, sizeof(statusText_));
-    }
-
-    bool affectsPrepare(const char* name) const override {
-        return (name && !std::strcmp(name, "gravityScript")) || KinematicsBase::affectsPrepare(name);
-    }
-
-    void onFileChanged(const char* path) override {
-        if (!path || !*path || !*gravityScript_.name() || !moonlive::touchesScripts(path)) return;
-        const char* slash = std::strrchr(path, '/');
-        const bool folder = (std::strlen(path) <= std::strlen(moonlive::kScriptDir) &&
-                             moonlive::pathTouchesFolder(path, moonlive::kScriptDir)) ||
-                            (std::strlen(path) <= std::strlen(moonlive::kFactoryScriptDir) &&
-                             moonlive::pathTouchesFolder(path, moonlive::kFactoryScriptDir));
-        if (!folder && std::strcmp(slash ? slash + 1 : path, gravityScript_.name()) != 0) return;
-        gravityScript_.fileChanged(path);
-        gravityReload_ = true;
-    }
-
-    void prepare() override {
-        KinematicsBase::prepare();
-        if (std::strcmp(gravityPreparedName_, gravityScript_.name()) != 0) gravityReload_ = true;
-        if (gravityReload_ && requested_ == Mode::Gravity) {
-            transition(Mode::Stopped);
-            gravityWaitForStop_ = true;
-        }
-        if (gravityWaitForStop_ && tracking()) return;
-        gravityWaitForStop_ = false;
-        gravityReload_ = false;
-        std::snprintf(gravityPreparedName_, sizeof(gravityPreparedName_), "%s", gravityScript_.name());
-        if (!*gravityScript_.name()) {
-            gravityScript_.engine().free();
-            gravityScript_.invalidate();
-            gravityScript_.releaseReporting(*this);
-            clearStatus();
-            return;
-        }
-        gravityScript_.sync(moonlive::motorSwingSysVars(), *this, moonlive::motorSwingBuiltins());
-        if (gravityScript_.ok() && !moonlive::motorSwingReady(gravityScript_.engine()))
-            setStatus("Gravity script needs int nextAngle() and int swingMs()", Severity::Error);
+        controls_.addReadOnly("activeProgram", programText_, sizeof(programText_));
+        KinematicsBase::defineControls();
     }
 
     void onControlChanged(const char* name) override {
@@ -102,11 +51,8 @@ public:
                 epochUs_ = static_cast<int64_t>(platform::uptimeUs());
                 epochSeconds_ = hours_ * 3600u + minutes_ * 60u;
                 synchronized_ = true;
-                if (requested_ != Mode::Crazy && requested_ != Mode::Gravity) transition(Mode::Normal);
+                if (requested_ != Mode::Program) transition(Mode::Normal);
             } else if (!std::strcmp(name, "normal")) transition(Mode::Normal);
-            else if (!std::strcmp(name, "crazy")) transition(Mode::Crazy);
-            else if (!std::strcmp(name, "gravity")) transition(Mode::Gravity);
-            else if (!std::strcmp(name, "gravityScript")) gravityReload_ = true;
             else if (!std::strcmp(name, "stop")) transition(Mode::Stopped);
             else if (!std::strcmp(name, "abort")) fault("Aborted; check references");
         }
@@ -118,45 +64,62 @@ public:
         const int64_t now = static_cast<int64_t>(platform::uptimeUs());
         updateClock(now);
         if (!monitor(now)) return;
-        if (gravityReload_ && !gravityWaitForStop_ && requested_ == Mode::Gravity) {
+        consumeProgramStarts(now);
+        if (requested_ == Mode::Program && requestedProgram_ && requestedProgram_->interrupted())
             transition(Mode::Stopped);
-            gravityWaitForStop_ = true;
-        }
-        if (gravityReload_ && (!gravityWaitForStop_ || !tracking())) {
-            if (auto* scheduler = Scheduler::instance()) scheduler->requestPrepareSelf(this);
-        }
-        if (gravityWaitForStop_ || requested_ == Mode::Stopped) return;
-        if (!compatible()) { fault("Three referenced continuous rotary axes required"); return; }
+        if (requested_ != Mode::Stopped && !compatible()) { fault("Three referenced continuous rotary axes required"); return; }
         if (transitioning_) {
-            if (tracking() || !kinematicsLayer()->stationary()) return;
+            if (tracking()) return;
+            if (requested_ != Mode::Stopped && !kinematicsLayer()->stationary()) return;
+            endProgram();
             transitioning_ = false;
             aligning_ = true;
             for (auto& due : nextUs_) due = now;
-            if (requested_ == Mode::Gravity && !beginGravity()) { fault("Gravity initialization failed"); return; }
-        }
-        if (requested_ == Mode::Crazy && crazyDeadlineUs_ && now >= crazyDeadlineUs_) {
-            transition(synchronized_ ? Mode::Normal : Mode::Stopped);
-            return;
-        }
-        if (requested_ == Mode::Crazy) {
-            setMessage("Crazy");
-            for (uint8_t i = 0; i < Count; ++i) {
-                if (ids_[i] == InvalidMotionId && now >= nextUs_[i] && !startRandom(i)) {
-                    fault("Random movement rejected"); return;
+            if (requested_ == Mode::Program) {
+                MotorProgramContext context{};
+                if (!requestedProgram_ || !requestedProgram_->effectivelyEnabled() || !requestedProgram_->canStart() ||
+                    !programContext(now, context) || !requestedProgram_->begin(context)) {
+                    fault("Program initialization failed"); return;
                 }
+                activeProgram_ = requestedProgram_;
+                for (auto& settled : programSettled_) settled = false;
+                for (uint8_t i = 0; i < Count; ++i)
+                    std::snprintf(driverNames_[i], sizeof(driverNames_[i]), "%s", motorDriver(i)->name());
+                setProgramName(activeProgram_->name());
+            } else {
+                programLock_.set(false);
+                if (requested_ == Mode::Stopped) setMessage("Stopped");
             }
-        } else if (requested_ == Mode::Gravity) {
+        }
+        if (requested_ == Mode::Stopped) return;
+        if (requested_ == Mode::Program) {
+            if (!activeProgram_ || !activeProgram_->effectivelyEnabled()) { fault("Program unavailable"); return; }
             for (uint8_t i = 0; i < Count; ++i) {
                 if (std::strcmp(driverNames_[i], motorDriver(i)->name()) != 0) {
-                    fault("Gravity axis assignment changed"); return;
+                    fault("Program axis assignment changed"); return;
                 }
             }
-            for (uint8_t i = 0; i < 2; ++i) {
-                if (!gravitySettled_[i] && ids_[i] == InvalidMotionId && !swingGravity(i)) {
-                    fault("Gravity script or movement rejected"); return;
+            if (activeProgram_->finished(now)) {
+                transition(synchronized_ ? Mode::Normal : Mode::Stopped);
+                return;
+            }
+            MotorProgramContext context{};
+            if (!programContext(now, context)) { fault("Program axis unavailable"); return; }
+            for (uint8_t i = 0; i < Count; ++i) {
+                if (ids_[i] != InvalidMotionId || !context.axes[i].idle || programSettled_[i]) continue;
+                MotorProgramMove move{};
+                const auto step = activeProgram_->nextMove(i, context, move);
+                switch (step) {
+                    case ProgramStep::Wait: break;
+                    case ProgramStep::Settled: programSettled_[i] = true; break;
+                    case ProgramStep::Move:
+                        if (launchProgram(i, context, move)) break;
+                        [[fallthrough]];
+                    case ProgramStep::Fault:
+                    default: fault(activeProgram_->faultMessage()); return;
                 }
             }
-            setMessage(gravitySettled_[0] && gravitySettled_[1] ? "Gravity: settled" : "Gravity: swinging");
+            setMessage(activeProgram_->programStatus());
         } else if (!synchronized_) {
             setMessage("Set time first");
         } else if (aligning_) {
@@ -181,36 +144,27 @@ public:
 
     void release() override {
         transition(Mode::Stopped);
-        gravityScript_.engine().free();
-        gravityScript_.invalidate();
-        gravityScript_.releaseReporting(*this);
-        gravityReload_ = false;
-        gravityWaitForStop_ = false;
-        gravityPreparedName_[0] = '\0';
+        endProgram();
+        programLock_.set(false);
         KinematicsBase::release();
     }
 
 private:
     static constexpr uint8_t Count = WatchtowerLayout::Count;
-    enum class Mode : uint8_t { Stopped, Normal, Crazy, Gravity };
+    static_assert(Count <= MotorProgramContext::MaxAxes);
+    enum class Mode : uint8_t { Stopped, Normal, Program };
     Mode requested_ = Mode::Stopped;
     bool transitioning_ = false, synchronized_ = false, aligning_ = true;
-    uint8_t hours_ = 12, minutes_ = 0, crazySpeed_ = 80, returnSpeed_ = 50;
-    uint16_t crazyMinDegrees_ = 90, crazyMaxDegrees_ = 1080, crazyPauseMs_ = 200, crazyDurationSec_ = 0;
-    moonlive::MoonLiveScript gravityScript_;
-    char gravityPreparedName_[moonlive::kMaxScriptName + 1]{};
-    uint16_t gravityCenterDeg_ = 180, gravityHourMs_ = 1800, gravityMinuteMs_ = 2400;
-    uint8_t gravityDamping_ = 72;
-    double gravityCenter_[2]{};
-    char gravitySwingText_[2][64] = {"--", "--"};
-    uint8_t gravitySwings_[2]{};
-    bool gravitySettled_[2]{}, gravityReload_ = false, gravityWaitForStop_ = false;
-    int64_t crazyDeadlineUs_ = 0;
-    int64_t epochUs_ = 0, nextUs_[Count]{};
+    uint8_t hours_ = 12, minutes_ = 0, returnSpeed_ = 50;
+    MotorProgramBase* activeProgram_ = nullptr;
+    MotorProgramBase* requestedProgram_ = nullptr;
+    MotorProgramLock programLock_;
+    bool programSettled_[Count]{};
+    int64_t requestedUs_ = 0, epochUs_ = 0, nextUs_[Count]{};
     uint32_t epochSeconds_ = 0;
     MotionId ids_[Count]{};
     char driverNames_[Count][kNameLen]{};
-    char clockText_[16] = "--:--:--", statusText_[64] = "Stopped";
+    char clockText_[16] = "--:--:--", statusText_[64] = "Stopped", programText_[kNameLen] = "--";
 
     WatchtowerLayout* clockLayout() const {
         auto* layout = assignedKinematicLayout();
@@ -259,19 +213,47 @@ private:
         }
     }
 
-    void transition(Mode mode) {
-        if (mode == Mode::Gravity && (gravityReload_ || !moonlive::motorSwingReady(gravityScript_.engine()))) {
-            setMessage("Select a valid gravity script first");
-            return;
+    void setProgramName(const char* name) {
+        if (!std::strcmp(programText_, name)) return;
+        std::snprintf(programText_, sizeof(programText_), "%s", name);
+        notifyValuesChanged();
+    }
+
+    void cancelProgramStarts() {
+        for (uint8_t i = 0; i < childCount(); ++i)
+            if (child(i)->role() == ModuleRole::MotorProgram) static_cast<MotorProgramBase*>(child(i))->cancelStart();
+    }
+
+    void consumeProgramStarts(int64_t now) {
+        MotorProgramBase* next = nullptr;
+        bool conflict = false;
+        for (uint8_t i = 0; i < childCount(); ++i) {
+            auto* c = child(i);
+            if (c->role() != ModuleRole::MotorProgram) continue;
+            auto* program = static_cast<MotorProgramBase*>(c);
+            if (!program->takeStart()) continue;
+            if (next) conflict = true;
+            next = program;
         }
-        if (mode == Mode::Crazy && crazyMinDegrees_ > crazyMaxDegrees_) {
-            transition(Mode::Stopped);
-            setMessage("Invalid crazy travel range");
-            return;
-        }
-        crazyDeadlineUs_ = mode == Mode::Crazy && crazyDurationSec_ ?
-            static_cast<int64_t>(platform::uptimeUs()) + int64_t(crazyDurationSec_) * 1000000 : 0;
+        if (!next) return;
+        if (conflict) { setMessage("Select one program to start"); return; }
+        if (!next->canStart()) { setMessage(next->unavailableMessage()); return; }
+        if (!compatible()) { setMessage("Three referenced continuous rotary axes required"); return; }
+        requestedUs_ = now;
+        transition(Mode::Program, next);
+    }
+
+    void endProgram() {
+        if (activeProgram_) activeProgram_->end();
+        activeProgram_ = nullptr;
+        setProgramName("--");
+    }
+
+    void transition(Mode mode, MotorProgramBase* program = nullptr) {
+        cancelProgramStarts();
+        if (mode == Mode::Program) programLock_.set(true);
         requested_ = mode;
+        requestedProgram_ = program;
         transitioning_ = true;
         for (uint8_t i = 0; i < Count; ++i) {
             if (ids_[i] == InvalidMotionId) continue;
@@ -284,14 +266,18 @@ private:
     }
 
     void fault(const char* message) {
+        cancelProgramStarts();
         requested_ = Mode::Stopped;
-        transitioning_ = true;
+        requestedProgram_ = nullptr;
+        transitioning_ = false;
         for (uint8_t i = 0; i < Count; ++i) {
             if (ids_[i] == InvalidMotionId) continue;
             auto* driver = trackedDriver(i);
             if (driver && driver->isMotionActive(ids_[i])) driver->abortMotion();
             ids_[i] = InvalidMotionId;
         }
+        endProgram();
+        programLock_.set(false);
         setMessage(message);
     }
 
@@ -308,7 +294,8 @@ private:
                 fault("Axis stopped or faulted"); return false;
             }
             ids_[i] = InvalidMotionId;
-            nextUs_[i] = now + (requested_ == Mode::Crazy ? int64_t(crazyPauseMs_) * 1000 : normalIntervalUs(i));
+            nextUs_[i] = now + normalIntervalUs(i);
+            if (!transitioning_ && activeProgram_) activeProgram_->completed(i, now);
         }
         return true;
     }
@@ -334,77 +321,38 @@ private:
         return true;
     }
 
-    bool startRandom(uint8_t i) {
-        auto* driver = motorDriver(i);
-        if (!driver->stationary()) return false;
-        const double distance = crazyMinDegrees_ + (crazyMaxDegrees_ - crazyMinDegrees_) * (motorRandom() % 10001) / 10000.0;
-        const double direction = (motorRandom() & 1u) ? 1.0 : -1.0;
-        const double target = driver->rotaryMotorLayout()->position() + direction * distance;
-        CoordinatedMotionPlanner::Axis axis{};
-        CoordinatedMotionPlanner::Profile profile{};
-        int32_t delta = 0;
-        const double percent = 30.0 + (crazySpeed_ - 30.0) * (motorRandom() % 10001) / 10000.0;
-        return driver->plannedAbsoluteSteps(target, delta, axis) &&
-            individualProfile(axis, std::min(double(crazySpeed_), percent), profile) && launch(i, target, profile);
-    }
-
-    // Fix one unwrapped bottom per hand so a large first swing goes THROUGH the bottom,
-    // never via a shortest path over the top. The dial remains stationary.
-    bool beginGravity() {
-        for (uint8_t i = 0; i < Count; ++i)
-            std::snprintf(driverNames_[i], sizeof(driverNames_[i]), "%s", motorDriver(i)->name());
-        for (uint8_t i = 0; i < 2; ++i) {
+    bool programContext(int64_t now, MotorProgramContext& context) {
+        context.count = Count;
+        context.nowUs = now;
+        context.requestedUs = requestedUs_;
+        for (uint8_t i = 0; i < Count; ++i) {
             auto* driver = motorDriver(i);
+            auto* layout = driver ? driver->rotaryMotorLayout() : nullptr;
             MotorStatus status{};
-            if (!driver->stationary() || !driver->getMotorStatus(status)) return false;
+            if (!layout || !driver->getMotorStatus(status)) return false;
             driver->syncLayoutPosition(status);
-            gravityCenter_[i] = WatchtowerLayout::nearestPosition(driver->rotaryMotorLayout()->position(), gravityCenterDeg_);
-            gravitySwings_[i] = 0;
-            gravitySettled_[i] = false;
-            std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "--");
+            const double position = layout->position(), calibration = driver->stepsPerUnit();
+            if (!layout->positionValid() || !std::isfinite(position) || !std::isfinite(calibration) || calibration <= 0.0) return false;
+            const bool idle = status.state == MotorState::Idle && driver->stationary();
+            if (ids_[i] == InvalidMotionId && !idle) return false; // unexpected external movement
+            context.axes[i] = {position, calibration, idle};
         }
         return true;
     }
 
-    bool swingGravity(uint8_t i) {
+    bool launchProgram(uint8_t i, const MotorProgramContext& context, const MotorProgramMove& move) {
+        if (!std::isfinite(move.target)) return false;
         auto* driver = motorDriver(i);
-        MotorStatus status{};
-        if (!driver->stationary() || !driver->getMotorStatus(status)) return false;
-        driver->syncLayoutPosition(status);
-        const double current = driver->rotaryMotorLayout()->position();
-        const double offset = current - gravityCenter_[i];
-        const double stepsPerDegree = driver->stepsPerUnit();
-        if (!std::isfinite(offset) || !std::isfinite(stepsPerDegree) || stepsPerDegree <= 0.0 ||
-            std::abs(offset) > 180.0 + 0.5 / stepsPerDegree) return false;
-        if (std::abs(offset) * stepsPerDegree <= 0.5 + 1e-8) {
-            gravitySettled_[i] = true;
-            std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "Settled");
-            notifyValuesChanged();
-            return true;
-        }
-        if (gravitySwings_[i] >= 64) return false;
-        const int32_t displacement = static_cast<int32_t>(std::lround(std::clamp(offset, -180.0, 180.0) * 100.0));
-        int32_t next = 0, duration = 0;
-        if (!moonlive::motorSwing(gravityScript_.engine(), i, displacement, gravityDamping_,
-                                 gravityHourMs_, gravityMinuteMs_, gravitySwings_[i], next, duration)) return false;
-        double target = gravityCenter_[i] + next / 100.0;
-        // At coarse resolutions, rounding can preserve amplitude indefinitely. Finish at
-        // the nearest representable bottom instead of bouncing between adjacent steps.
-        const double roundedOffset = offset + std::round((target - current) * stepsPerDegree) / stepsPerDegree;
-        if (next != 0 && (std::abs(roundedOffset) >= std::abs(offset) - 1e-8 ||
-            std::abs(target - current) * stepsPerDegree < 0.5)) {
-            target = gravityCenter_[i];
-            duration = moonlive::motorSwingHalfPeriod(displacement, i == 0 ? gravityHourMs_ : gravityMinuteMs_, true);
-        }
         CoordinatedMotionPlanner::Axis axis{};
         CoordinatedMotionPlanner::Profile profile{};
         int32_t delta = 0;
-        if (!driver->plannedAbsoluteSteps(target, delta, axis) || !moonlive::motorSwingProfile(axis, duration, profile) ||
-            !launch(i, target, profile, true)) return false;
-        std::snprintf(gravitySwingText_[i], sizeof(gravitySwingText_[i]), "%u%%: %+.2f -> %+.2f deg, %.2fs",
-                      unsigned(gravityDamping_), offset, offset + delta / stepsPerDegree, duration / 1000.0);
-        notifyValuesChanged();
-        ++gravitySwings_[i];
+        if (!driver->plannedAbsoluteSteps(move.target, delta, axis)) return false;
+        if (move.pendulum) {
+            if (move.durationMs < 250 || move.durationMs > 10000 || !motorProgramTimedProfile(axis, move.durationMs, profile)) return false;
+        } else if (move.durationMs || !std::isfinite(move.speedPercent) || move.speedPercent <= 0.0 ||
+                   move.speedPercent > 100.0 || !individualProfile(axis, move.speedPercent, profile)) return false;
+        if (!launch(i, move.target, profile, move.pendulum)) return false;
+        activeProgram_->moved(i, context.axes[i].position + delta / context.axes[i].stepsPerUnit, move);
         return true;
     }
 
