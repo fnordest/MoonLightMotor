@@ -2511,3 +2511,36 @@ body.assign-mode .control-encoder input { cursor: pointer; }
 
 /* The record button glows while it records, so the three seconds are visible. */
 .preview-bar-btn.recording { color: var(--red); }
+
+/* Motor preview shares the existing pane and layout; no additional canvas or stream. */
+.preview-pane.motor-mode #preview,
+.preview-pane.motor-mode #preview-labels,
+.preview-pane.motor-mode #preview-status,
+.preview-pane.motor-mode #preview-dot,
+.preview-pane.motor-mode #preview-record,
+.preview-pane.motor-mode #preview-numbers { display: none; }
+#preview-kind { opacity: 1; color: var(--fg); font-weight: 600; }
+#preview-kind[aria-pressed="true"] { color: var(--accent); }
+#motor-preview[hidden] { display: none; }
+#motor-preview { padding: 8px; overflow: auto; max-height: calc(100dvh - 100px); min-width: 0; }
+#motor-preview-select { width: 100%; color: var(--fg); background: var(--bg-1); border: 1px solid var(--border); border-radius: 6px; padding: 6px; margin-bottom: 8px; }
+#motor-preview-content { min-width: 0; }
+#motor-preview svg { display: block; width: 100%; max-height: 340px; }
+.motor-view-heading { padding: 4px 2px 8px; overflow-wrap: anywhere; }
+.motor-clock-time { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 4px; }
+.motor-preview-muted { font-size: 11px; color: var(--fg-muted); overflow-wrap: anywhere; }
+.motor-preview-note { margin: 8px 0 2px; }
+.motor-axis-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)); gap: 6px; }
+.motor-axis { min-width: 0; border: 1px solid var(--border); border-radius: 7px; padding: 8px; background: var(--card-bg-0); }
+.motor-axis-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px; overflow-wrap: anywhere; }
+.motor-axis-ref { font-size: 10px; color: var(--fg-muted); }
+.motor-axis-value { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; margin: 3px 0; }
+.motor-switches { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
+.motor-switch { border: 1px solid var(--border); border-radius: 4px; padding: 2px 4px; font-size: 10px; color: var(--fg-muted); }
+.motor-switch[data-state="Active"] { color: var(--yellow); border-color: var(--yellow); }
+.motor-switch[data-state="Unavailable"] { color: var(--red); }
+.mode-under #motor-preview { flex: 1 1 0; min-height: 0; max-height: none; }
+.mode-pip #motor-preview { max-height: min(60dvh, 360px); padding: 5px; }
+.mode-pip .motor-axis-grid { grid-template-columns: 1fr; }
+.mode-pip .motor-axis { padding: 5px; }
+.mode-pip .motor-axis-value { font-size: 14px; }

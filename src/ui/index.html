@@ -38,6 +38,7 @@
                          it never fights the canvas's camera-orbit pointer handler). -->
                     <div class="preview-bar">
                         <span class="preview-grip" title="Drag preview">⠿</span>
+                        <button type="button" id="preview-kind" class="preview-bar-btn" aria-label="Switch between lights and motors" aria-pressed="false" title="Switch between lights and motors" hidden>Lights</button>
                         <!-- Shown only when the device auto-downscales the preview because the
                              WebSocket link can't stream every light fast enough. -->
                         <span id="preview-status" class="preview-status" hidden></span>
@@ -56,6 +57,12 @@
                          Same box as #preview, pointer-events:none so orbit still works. -->
                     <canvas id="preview"></canvas>
                     <canvas id="preview-labels"></canvas>
+                    <section id="motor-preview" aria-label="Motor preview" hidden>
+                        <label for="motor-preview-select" class="visually-hidden">Motor preview view</label>
+                        <select id="motor-preview-select"></select>
+                        <div id="motor-preview-content"></div>
+                        <p class="motor-preview-muted motor-preview-note">Reported step position, not encoder feedback.</p>
+                    </section>
                 </div>
                 <!-- The split between cards and preview: sideways beside the preview, up and down
                      under it, hidden while it floats. preview3d.js::setupLayout drives it. -->

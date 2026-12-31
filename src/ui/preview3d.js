@@ -973,9 +973,11 @@ function resetCamera() {
 
 function startRenderLoop() {
     if (glLoopRunning) return;
+    const canvas = document.getElementById("preview");
     glLoopRunning = true;
     function loop() {
-        if (!lastVerts) { glLoopRunning = false; return; }
+        // A dismissed pane or the motor view must not keep drawing cached light frames.
+        if (!lastVerts || !canvas?.clientWidth || !canvas.clientHeight) { glLoopRunning = false; return; }
         drawVerts();
         requestAnimationFrame(loop);
     }

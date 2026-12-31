@@ -1,0 +1,35 @@
+JavaScript syntax checks (node --check): PASS
+
+Dedicated motor preview smoke test
+PASS: shared pane switch, existing eight-slot subscription limit, light stream stopped
+PASS: independently rotated dial and hands, signed multi-turn positions, clock and active program
+PASS: live WebSocket patch updates without replacing picker or control panel
+PASS: unknown and restored axes do not draw confirmed position markers
+PASS: MasterSlave rails, common travel, ratio/offset, position changes, soft/physical limits and switches
+PASS: independent rotary and linear motor overview
+PASS: hide releases added subscriptions; re-show waits for full motor state
+PASS: disconnect clears position markers and reconnect restores only fresh state
+PASS: motor pane fits narrow floating layout
+PASS: return to lights restores light stream and normal preview controls
+PASS: non-motor firmware does not show the preview toggle
+Page errors: []
+
+Existing Watchtower UI regression
+PASS: five collapsed groups, all controls rendered once, stop and abort dispatch their original API commands
+PASS: live values update without replacing editor or group DOM
+PASS: editor collapse and reopen retain unsaved text, even when save fails
+PASS: disclosure state survives card rebuild
+PASS: saved disclosure state restored in a fresh page
+PASS: disclosure state follows module rename
+PASS: parent main controls remain visible if future child roles are accepted
+PASS: unknown controls remain visible; hidden-flag schema changes remove empty groups and converge
+PASS: ordinary leaf rendering unchanged; editor toggle available generically
+PASS: editor toolbar fits narrow cards
+PASS: nested program tabs show only one child, do not start motion, and leave parent stop/abort visible
+PASS: explicit start addresses the selected child; script disclosure survives nested tab changes
+PASS: MasterSlave tabs, common range, collapsed manual controls and linear Gravity start dispatch
+PASS: ScriptProgram nested tab, collapsible settings and editor, explicit start
+PASS: live button assignment is switch-only; confirmed, hidden, readonly and ordinary buttons excluded
+Page errors: []
+
+Git patch applies cleanly to the reconstructed baseline: PASS

@@ -157,7 +157,6 @@ namespace mm {
             GPIO_IS_VALID_OUTPUT_GPIO(static_cast<gpio_num_t>(pin));
     }
 
-
     size_t RMT_ENCODER_FUNC_ATTR encodeStepStream(const void* data, size_t dataSize,
         size_t symbolsWritten, size_t symbolsFree, rmt_symbol_word_t* symbols, bool* done, void* arg) {
 
@@ -479,8 +478,6 @@ namespace mm {
 
         return true;
     }
-
-
 
     bool readSteps(const MotorHandle& state, uint32_t& steps) {
 

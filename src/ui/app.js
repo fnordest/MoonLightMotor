@@ -6,6 +6,7 @@
 // default; entry-point is the WS init at the bottom: no ordering surprises.
 import { installPicker, HOST_DOWNLOAD, loadReleases } from "./install-picker.js";
 import { preview } from "./preview3d.js";
+import { motorPreview, motorPreviewSubscription } from "./motor-preview.js";
 import { markExpandable, panelFit, panelRefit, panelGrips, setupPanel } from "./panel.js";
 import { encodeGif } from "./gif.js";
 import { mountDeviceMap } from "./devicemap.js";
@@ -50,7 +51,7 @@ let selectedModule = null;
 let availableTypes = [];        // populated from GET /api/types after first connection
 let ws = null;
 let structuralRenderPending = false;   // a full state arrived mid-edit; its render waits for the edit to end
-let subscribedRoot;              // the root this socket's subscription names; undefined until one is sent
+let subscribedRoot;              // subscription signature; undefined until one is sent
 const WS_RETRY_MIN_MS = 200;     // first reconnect is quick so a dropped initial connect (common on Safari,
                                  // whose first attempt can lose a contended socket) comes back near-instantly
 let wsRetryMs = WS_RETRY_MIN_MS; // exponential backoff: 200 → 400 → 800 → … → 5000 ceiling
@@ -148,6 +149,7 @@ function wsUrl(path) {
 }
 
 function connectWs() {
+    motorPreview.connection(false);
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
     if (ws) {
         try { ws.close(); } catch {}
@@ -210,6 +212,7 @@ function connectWs() {
             // without a `modules` array, or it would clobber `state` and blank the module view.
             if (!Array.isArray(data.modules)) return;
             state = data;
+            motorPreview.fullState(state);
             if (helpPending) loadHelp();
             relayMoonCloudOutbox();
             downloadMissingScripts();
@@ -258,12 +261,15 @@ const ALWAYS_WITH_CHILDREN = ["MoonCloudModule"];
 ///
 /// The root comes with its descendants; the modules read beside it come alone (`only`), so System's children, such as MoonShine, are sent once their root is shown. Sent on every change of root: the answer is a full state, which renderStructure draws.
 function subscribe(root) {
-    if (!ws || ws.readyState !== WebSocket.OPEN || root === subscribedRoot) return;
-    subscribedRoot = root;
-    ws.send(JSON.stringify({ subscribe: root ? [root, ...ALWAYS_WITH_CHILDREN] : ALWAYS_WITH_CHILDREN, only: ALWAYS_SUBSCRIBED }));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const request = JSON.stringify(motorPreviewSubscription(root, ALWAYS_WITH_CHILDREN, ALWAYS_SUBSCRIBED, motorPreview.wantsState()));
+    if (request === subscribedRoot) return;
+    subscribedRoot = request;
+    ws.send(request);
 }
 
 function setWsDot(connected) {
+    motorPreview.connection(connected);
     const dot = document.getElementById("ws-dot");
     if (!dot) return;
     dot.className = connected ? "ws-dot connected" : "ws-dot disconnected";
@@ -352,6 +358,15 @@ async function init() {
     // Open the WebSocket FIRST, before any HTTP fetch: the device answers the subscription it sends on open with the state the page shows, so the socket is the one state source.
     // Safari opens more parallel connections up front and gives up on a contended one sooner, so a socket opened after the page's other loads lands in the busiest moment of the device's small socket pool and is abandoned: the interface shows but never goes live. Opened first, it takes an uncontended slot.
     connectWs();
+    setupPreviews();
+    // A tab left open over a device that switched to MoonBase finds MoonBase answering here, and hands over to its page.
+    if (await moonbaseHandoff()) return;
+    // The type catalog loads beside the state; loadTypes holds its re-render while the user edits a field.
+    loadTypes();
+}
+
+function setupPreviews() {
+    motorPreview.init(syncPreviewMode);
     preview.init();
     preview.setupLayout();
     setupPanel(document.getElementById("main"), (x) => preview.widenCardsTo(x), () => preview.saveLayout());
@@ -364,14 +379,10 @@ async function init() {
             wsPreview.send(Uint8Array.from(bytes));
     });
     preview.onWantsFrames((wanted) => {
-        previewWanted = wanted;
-        if (wanted) { wspRetryMs = WSP_RETRY_MIN_MS; connectPreview(); }
-        else disconnectPreview();
+        motorPreview.setPaneVisible(wanted);
+        previewPaneVisible = wanted;
+        syncPreviewMode();
     });
-    // A tab left open over a device that switched to MoonBase finds MoonBase answering here, and hands over to its page.
-    if (await moonbaseHandoff()) return;
-    // The type catalog loads beside the state; loadTypes holds its re-render while the user edits a field.
-    loadTypes();
 }
 
 // The type catalog, stale-while-revalidate (RFC 5861): the copy this device sent last shows at once, since a board takes seconds to build a fresh one, and the fetch replaces it only when it changed.
@@ -409,7 +420,19 @@ function loadTypes(attempt = 0) {
 // source: a dismissed preview costs the device nothing.
 let wsPreview = null;
 let wspRetryTimer = null;   // pending preview reconnect, canceled on close/hide
-let previewWanted = false;              // does the pane currently want frames?
+let previewWanted = false;              // does the pane currently want light frames?
+let previewPaneVisible = false;
+
+function syncPreviewMode() {
+    const wanted = previewPaneVisible && !motorPreview.isMotorMode();
+    if (wanted && !previewWanted) {
+        previewWanted = true;
+        wspRetryMs = WSP_RETRY_MIN_MS;
+        if (!document.hidden) connectPreview();
+        preview.redraw();
+    } else if (!wanted) disconnectPreview();
+    subscribe(selectedModule || lsRead(LS_SELECTED, null));
+}
 const WSP_RETRY_MIN_MS = 1000, WSP_RETRY_MAX_MS = 15000;
 let wspRetryMs = WSP_RETRY_MIN_MS;
 
@@ -1812,6 +1835,7 @@ function startRename(nameEl, oldName) {
 
 // The view state the page keeps by module name follows a rename, so the open tab, the open controls and a resized textarea stay as they were.
 function renameViewKeys(from, to) {
+    motorPreview.rename(from, to);
     for (const [parent, child] of Object.entries(selectedTabs)) if (child === from) selectedTabs[parent] = to;
     if (from in selectedTabs) { selectedTabs[to] = selectedTabs[from]; delete selectedTabs[from]; }
     safeLocalSet(LS_TABS, JSON.stringify(selectedTabs));
@@ -4975,6 +4999,7 @@ let renderedMode_ = null;
 
 function updateValues() {
     if (!state || !state.modules) return;
+    motorPreview.update(state);
     // A mode change adds or removes rows, so patching values cannot express it: rebuild once.
     const mode = uiMode();
     if (renderedMode_ !== null && renderedMode_ !== mode) {

@@ -1,0 +1,589 @@
+diff --git a/src/tests/motor_preview_smoke.py b/src/tests/motor_preview_smoke.py
+new file mode 100644
+index 0000000..2768fb3
+--- /dev/null
++++ b/src/tests/motor_preview_smoke.py
+@@ -0,0 +1,135 @@
++"""Offline browser regression for the motor preview. Run with Python Playwright + Chromium."""
++import pathlib, re, shutil, os
++from playwright.sync_api import sync_playwright
++
++ui = pathlib.Path(__file__).resolve().parents[1] / 'ui'
++
++def control(name, value, kind='text', **meta):
++    return dict(name=name, value=value, type=kind, **meta)
++
++def module(name, kind, role='generic', controls=(), children=(), **meta):
++    return dict(name=name, type=kind, role=role, enabled=True, controls=list(controls), children=list(children), **meta)
++
++def rotary(name, position, reference='Referenced'):
++    return module(name, 'RotaryLayout', 'motorlayout', [control('position', str(position), 'display'), control('positionStatus', reference, 'display'), control('continuousRotation', True, 'bool'), control('minAngleDeg', -180, 'int16'), control('maxAngleDeg', 180, 'int16'), control('indexSwitch', 'Released', 'display')])
++
++def linear(name, position):
++    return module(name, 'LinearMotorLayout', 'motorlayout', [control('position', str(position), 'display'), control('positionStatus', 'Referenced', 'display'), control('travelDistanceMm', 100, 'uint16'), control('softLimitMm', 40, 'uint16'), control('minEndSwitch', 'Released', 'display'), control('maxEndSwitch', 'Released', 'display')])
++
++def driver(name, layout):
++    return module(name, 'MotorDriver', 'motordriver', [control('layout', layout, hidden=True), control('state', 'Idle', 'display')])
++
++def layer(name, layout, drivers, controller):
++    keys = ['masterDriverName', 'slaveDriverName', 'thirdDriverName']
++    return module(name, 'KinLayer', 'kinematicslayer', [control('layoutName', layout, hidden=True), *[control(key, driver, hidden=True) for key, driver in zip(keys, drivers)]], [controller])
++
++clock = module('Clock', 'Watchtower', 'kinematics', [control('clock','12:34:56','display'),control('status','Gravity: swinging','display'),control('activeProgram','Gravity','display')])
++pair = module('PairController','MasterSlave','kinematics',[control('status','Moving','display'),control('activeProgram','Crazy','display'),control('commonTravelMm','-17.498 .. 22.498','display'),control('syncErrorMm','0.001','display')])
++layouts = [rotary('HourLayout',750),rotary('MinuteLayout',-450),rotary('DialLayout',45),linear('MasterLayout',10),linear('SlaveLayout',-15),module('ClockGeometry','ClockLayout','kinematicslayout'),module('PairGeometry','MSLayout','kinematicslayout',[control('ratio','-2'),control('offsetMm','5')])]
++drivers = [driver(n, l) for n,l in zip(['HourMotor','MinuteMotor','DialMotor','MasterMotor','SlaveMotor'], [m['name'] for m in layouts[:5]])]
++state = dict(modules=[module('Control','ControlModule'),module('MotorLayout','MotorLayout',children=layouts),module('MotorDrivers','MotorDrivers',children=drivers),module('Kinematics','Kinematics',children=[layer('Tower','ClockGeometry',['HourMotor','MinuteMotor','DialMotor'],clock),layer('Pair','PairGeometry',['MasterMotor','SlaveMotor'],pair)])])
++# The device sends an outline when the motor roots are not subscribed.
++def outline(m):
++    return {**{k:v for k,v in m.items() if k not in ('controls','children')},'children':[outline(c) for c in m.get('children',[])]}
++outline_state=dict(modules=[state['modules'][0],*[outline(m) for m in state['modules'][1:]]])
++
++with sync_playwright() as pw:
++    browser = pw.chromium.launch(executable_path=os.environ.get('CHROMIUM') or shutil.which('chromium'), args=['--no-sandbox','--enable-unsafe-swiftshader'])
++    page = browser.new_page(viewport={'width':1450,'height':1000})
++    errors=[]; page.on('pageerror',lambda e: errors.append(str(e)))
++    sources={f.name:f.read_text() for f in ui.glob('*.js')}
++    sources['app.js']=sources['app.js'].replace('document.addEventListener("DOMContentLoaded", init);','')+'''\nwindow.previewSmoke={
++        start(){selectedModule="Control"; connectWs(); setupPreviews();},
++        chooseRoot(name){selectModule(name);},
++        patchModel:applyStatePatch,
++    };'''
++    page.set_content(re.sub(r'<script[^>]*>.*?</script>|<link[^>]*>','',(ui/'index.html').read_text(),flags=re.S))
++    page.add_style_tag(content=(ui/'style.css').read_text())
++    page.add_script_tag(content=(ui/'vendor/prism.js').read_text())
++    page.evaluate(r'''async sources=>{
++        const storage = new Map(); Object.defineProperty(window,'localStorage',{configurable:true,value:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)}});
++        window.fetch=async()=>new Response('{}');
++        window.sockets=[]; window.requests=[];
++        window.WebSocket=class {
++            static OPEN=1;static CONNECTING=0;
++            constructor(url){this.url=url;this.readyState=0;sockets.push(this);setTimeout(()=>{if(this.readyState===0){this.readyState=1;this.onopen?.();}},0);}
++            send(body){requests.push({url:this.url,body:typeof body==='string'?body:'binary'});}
++            close(){this.readyState=3;this.onclose?.();}
++        };
++        window.latestControl=()=>sockets.filter(s=>s.url.endsWith('/ws')&&s.readyState===1).at(-1);
++        window.deliver=data=>latestControl().onmessage({data:JSON.stringify(data)});
++        window.subscription=()=>requests.filter(r=>r.url.endsWith('/ws')&&r.body.startsWith('{"subscribe"')).map(r=>JSON.parse(r.body)).at(-1);
++        const urls = new Map(); const build=name=>{if(urls.has(name))return urls.get(name);const code=sources[name].replace(/(from\s+["'])\.\/([^"']+)(["'])/g,(_,a,n,b)=>a+build(n)+b);const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));urls.set(name,url);return url;};
++        await import(build('app.js'));previewSmoke.start();
++    }''', sources)
++    page.wait_for_function('!!latestControl() && !!subscription()')
++    page.evaluate('s=>deliver(s)', outline_state)
++    toggle=page.locator('#preview-kind'); picker=page.locator('#motor-preview-select'); content=page.locator('#motor-preview-content')
++    toggle.wait_for(state='visible'); assert toggle.inner_text()=='Lights'
++    assert page.evaluate('sockets.some(s=>s.url.endsWith("/wsp")&&s.readyState===1)')
++    assert 'MotorLayout' not in page.evaluate('subscription().subscribe')
++    toggle.click(); page.wait_for_function('subscription().subscribe.includes("MotorLayout")')
++    request=page.evaluate('subscription()'); assert len(request['subscribe'])+len(request['only'])<=8
++    assert set(['Control','MotorLayout','MotorDrivers','Kinematics']).issubset(request['subscribe']) and 'PreviewDriver' not in request['only']
++    assert page.evaluate('!sockets.some(s=>s.url.endsWith("/wsp")&&s.readyState<2)')
++    assert page.locator('#preview').is_hidden(); assert page.locator('#preview-record').is_hidden()
++    print('PASS: shared pane switch, existing eight-slot subscription limit, light stream stopped')
++    page.evaluate('s=>deliver(s)',state)
++    page.wait_for_function('document.querySelector("#motor-preview-select").value==="Tower"')
++    def transform(name): return content.locator(f'[data-axis="{name}"]').get_attribute('transform')
++    assert transform('Hour')=='rotate(30 140 140)' and transform('Minute')=='rotate(270 140 140)' and transform('Dial')=='rotate(45 140 140)'
++    assert '12:34:56' in content.inner_text() and 'Gravity' in content.inner_text()
++    assert '750.000 °' in content.inner_text() and '-450.000 °' in content.inner_text()
++    if os.environ.get('MOTOR_PREVIEW_SHOTS'):
++        page.locator('.preview-pane').screenshot(path=str(pathlib.Path(os.environ['MOTOR_PREVIEW_SHOTS']) / 'watchtower_preview.png'))
++    print('PASS: independently rotated dial and hands, signed multi-turn positions, clock and active program')
++    page.evaluate('()=>{window.originalPicker=document.querySelector("#motor-preview-select"); window.originalPanel=document.querySelector("#main").firstElementChild;}')
++    page.evaluate('()=>deliver({patch:[{path:"HourLayout/position",value:"-721"},{path:"DialLayout/position",value:"810"},{path:"Clock/clock",value:"12:34:57"}]})')
++    page.wait_for_function('document.querySelector(\'[data-axis="Hour"]\')?.getAttribute("transform")==="rotate(359 140 140)"')
++    assert transform('Dial')=='rotate(90 140 140)' and '12:34:57' in content.inner_text()
++    assert page.evaluate('originalPicker===document.querySelector("#motor-preview-select") && originalPanel===document.querySelector("#main").firstElementChild')
++    print('PASS: live WebSocket patch updates without replacing picker or control panel')
++    page.evaluate('()=>deliver({patch:[{path:"HourLayout/positionStatus",value:"Restored"},{path:"MinuteLayout/positionStatus",value:"Unknown"},{path:"MinuteLayout/position",value:"--"}]})')
++    page.wait_for_function('!document.querySelector(\'[data-axis="Hour"]\') && !document.querySelector(\'[data-axis="Minute"]\')')
++    assert 'Restored' in content.inner_text() and 'not confirmed' in content.inner_text()
++    print('PASS: unknown and restored axes do not draw confirmed position markers')
++    picker.select_option('Pair'); page.wait_for_function('document.querySelector("#motor-preview-content").textContent.includes("Common master range")')
++    assert 'Ratio -2' in content.inner_text() and '0.001 mm' in content.inner_text() and '-15.000 mm' in content.inner_text()
++    if os.environ.get('MOTOR_PREVIEW_SHOTS'):
++        page.locator('.preview-pane').screenshot(path=str(pathlib.Path(os.environ['MOTOR_PREVIEW_SHOTS']) / 'masterslave_preview.png'))
++    master=content.locator('[data-axis="Master"]'); before=master.get_attribute('x')
++    page.evaluate('()=>deliver({patch:[{path:"MasterLayout/position",value:"45"},{path:"SlaveLayout/position",value:"-55"},{path:"MasterLayout/maxEndSwitch",value:"Active"}]})')
++    page.wait_for_function('document.querySelector("#motor-preview-content").textContent.includes("Outside physical travel")')
++    assert master.get_attribute('x')!=before and 'Outside soft limits' in content.inner_text()
++    assert content.locator('.motor-switch[data-state="Active"]').inner_text()=='MAX: Active'
++    print('PASS: MasterSlave rails, common travel, ratio/offset, position changes, soft/physical limits and switches')
++    picker.select_option(''); page.wait_for_function('document.querySelectorAll("#motor-preview-content .motor-axis").length===5')
++    assert 'HourMotor' in content.inner_text()
++    print('PASS: independent rotary and linear motor overview')
++    page.locator('#preview-close').click(); page.wait_for_function('!subscription().subscribe.includes("MotorLayout")')
++    assert page.locator('.workspace').evaluate('(e)=>e.classList.contains("preview-hidden")')
++    page.evaluate('s=>deliver(s)',outline_state)
++    page.locator('#preview-show').click(); page.wait_for_function('subscription().subscribe.includes("MotorLayout")')
++    page.wait_for_function('document.querySelector("#motor-preview-content").textContent.includes("Waiting")')
++    page.evaluate('s=>deliver(s)',state); page.wait_for_function('document.querySelectorAll("#motor-preview-content .motor-axis").length===5')
++    print('PASS: hide releases added subscriptions; re-show waits for full motor state')
++    page.evaluate('()=>latestControl().close()')
++    page.wait_for_function('!document.querySelector("#motor-preview-content [data-axis]")')
++    page.wait_for_function('!!latestControl()')
++    page.evaluate('s=>deliver(s)',state); page.wait_for_function('document.querySelectorAll("#motor-preview-content .motor-axis").length===5')
++    print('PASS: disconnect clears position markers and reconnect restores only fresh state')
++    page.set_viewport_size({'width':450,'height':750})
++    page.wait_for_function('document.querySelector(".workspace").classList.contains("mode-pip")')
++    assert page.locator('#preview-close').is_visible() and toggle.is_visible()
++    assert page.locator('.preview-pane').evaluate('(e)=>e.scrollWidth<=e.clientWidth+2')
++    print('PASS: motor pane fits narrow floating layout')
++    toggle.click(); page.wait_for_function('subscription().only.includes("PreviewDriver")')
++    page.wait_for_function('sockets.some(s=>s.url.endsWith("/wsp")&&s.readyState===1)')
++    assert page.locator('#motor-preview').is_hidden() and page.locator('#preview-record').is_visible()
++    print('PASS: return to lights restores light stream and normal preview controls')
++    page.evaluate('()=>deliver({modules:[{name:"Control",type:"ControlModule",role:"generic",enabled:true,controls:[],children:[]}]})')
++    toggle.wait_for(state='hidden')
++    print('PASS: non-motor firmware does not show the preview toggle')
++    assert not errors, errors
++    print('Page errors:',errors)
++    browser.close()
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 8b95c37..dcc00b7 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -6,6 +6,7 @@
+ // default; entry-point is the WS init at the bottom: no ordering surprises.
+ import { installPicker, HOST_DOWNLOAD, loadReleases } from "./install-picker.js";
+ import { preview } from "./preview3d.js";
++import { motorPreview, motorPreviewSubscription } from "./motor-preview.js";
+ import { markExpandable, panelFit, panelRefit, panelGrips, setupPanel } from "./panel.js";
+ import { encodeGif } from "./gif.js";
+ import { mountDeviceMap } from "./devicemap.js";
+@@ -50,7 +51,7 @@ let selectedModule = null;
+ let availableTypes = [];        // populated from GET /api/types after first connection
+ let ws = null;
+ let structuralRenderPending = false;   // a full state arrived mid-edit; its render waits for the edit to end
+-let subscribedRoot;              // the root this socket's subscription names; undefined until one is sent
++let subscribedRoot;              // subscription signature; undefined until one is sent
+ const WS_RETRY_MIN_MS = 200;     // first reconnect is quick so a dropped initial connect (common on Safari,
+                                  // whose first attempt can lose a contended socket) comes back near-instantly
+ let wsRetryMs = WS_RETRY_MIN_MS; // exponential backoff: 200 → 400 → 800 → … → 5000 ceiling
+@@ -148,6 +149,7 @@ function wsUrl(path) {
+ }
+ 
+ function connectWs() {
++    motorPreview.connection(false);
+     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+     if (ws) {
+         try { ws.close(); } catch {}
+@@ -210,6 +212,7 @@ function connectWs() {
+             // without a `modules` array, or it would clobber `state` and blank the module view.
+             if (!Array.isArray(data.modules)) return;
+             state = data;
++            motorPreview.fullState(state);
+             if (helpPending) loadHelp();
+             relayMoonCloudOutbox();
+             downloadMissingScripts();
+@@ -258,12 +261,15 @@ const ALWAYS_WITH_CHILDREN = ["MoonCloudModule"];
+ ///
+ /// The root comes with its descendants; the modules read beside it come alone (`only`), so System's children, such as MoonShine, are sent once their root is shown. Sent on every change of root: the answer is a full state, which renderStructure draws.
+ function subscribe(root) {
+-    if (!ws || ws.readyState !== WebSocket.OPEN || root === subscribedRoot) return;
+-    subscribedRoot = root;
+-    ws.send(JSON.stringify({ subscribe: root ? [root, ...ALWAYS_WITH_CHILDREN] : ALWAYS_WITH_CHILDREN, only: ALWAYS_SUBSCRIBED }));
++    if (!ws || ws.readyState !== WebSocket.OPEN) return;
++    const request = JSON.stringify(motorPreviewSubscription(root, ALWAYS_WITH_CHILDREN, ALWAYS_SUBSCRIBED, motorPreview.wantsState()));
++    if (request === subscribedRoot) return;
++    subscribedRoot = request;
++    ws.send(request);
+ }
+ 
+ function setWsDot(connected) {
++    motorPreview.connection(connected);
+     const dot = document.getElementById("ws-dot");
+     if (!dot) return;
+     dot.className = connected ? "ws-dot connected" : "ws-dot disconnected";
+@@ -352,6 +358,15 @@ async function init() {
+     // Open the WebSocket FIRST, before any HTTP fetch: the device answers the subscription it sends on open with the state the page shows, so the socket is the one state source.
+     // Safari opens more parallel connections up front and gives up on a contended one sooner, so a socket opened after the page's other loads lands in the busiest moment of the device's small socket pool and is abandoned: the interface shows but never goes live. Opened first, it takes an uncontended slot.
+     connectWs();
++    setupPreviews();
++    // A tab left open over a device that switched to MoonBase finds MoonBase answering here, and hands over to its page.
++    if (await moonbaseHandoff()) return;
++    // The type catalog loads beside the state; loadTypes holds its re-render while the user edits a field.
++    loadTypes();
++}
++
++function setupPreviews() {
++    motorPreview.init(syncPreviewMode);
+     preview.init();
+     preview.setupLayout();
+     setupPanel(document.getElementById("main"), (x) => preview.widenCardsTo(x), () => preview.saveLayout());
+@@ -364,14 +379,10 @@ async function init() {
+             wsPreview.send(Uint8Array.from(bytes));
+     });
+     preview.onWantsFrames((wanted) => {
+-        previewWanted = wanted;
+-        if (wanted) { wspRetryMs = WSP_RETRY_MIN_MS; connectPreview(); }
+-        else disconnectPreview();
++        motorPreview.setPaneVisible(wanted);
++        previewPaneVisible = wanted;
++        syncPreviewMode();
+     });
+-    // A tab left open over a device that switched to MoonBase finds MoonBase answering here, and hands over to its page.
+-    if (await moonbaseHandoff()) return;
+-    // The type catalog loads beside the state; loadTypes holds its re-render while the user edits a field.
+-    loadTypes();
+ }
+ 
+ // The type catalog, stale-while-revalidate (RFC 5861): the copy this device sent last shows at once, since a board takes seconds to build a fresh one, and the fetch replaces it only when it changed.
+@@ -409,7 +420,19 @@ function loadTypes(attempt = 0) {
+ // source: a dismissed preview costs the device nothing.
+ let wsPreview = null;
+ let wspRetryTimer = null;   // pending preview reconnect, canceled on close/hide
+-let previewWanted = false;              // does the pane currently want frames?
++let previewWanted = false;              // does the pane currently want light frames?
++let previewPaneVisible = false;
++
++function syncPreviewMode() {
++    const wanted = previewPaneVisible && !motorPreview.isMotorMode();
++    if (wanted && !previewWanted) {
++        previewWanted = true;
++        wspRetryMs = WSP_RETRY_MIN_MS;
++        if (!document.hidden) connectPreview();
++        preview.redraw();
++    } else if (!wanted) disconnectPreview();
++    subscribe(selectedModule || lsRead(LS_SELECTED, null));
++}
+ const WSP_RETRY_MIN_MS = 1000, WSP_RETRY_MAX_MS = 15000;
+ let wspRetryMs = WSP_RETRY_MIN_MS;
+ 
+@@ -1812,6 +1835,7 @@ function startRename(nameEl, oldName) {
+ 
+ // The view state the page keeps by module name follows a rename, so the open tab, the open controls and a resized textarea stay as they were.
+ function renameViewKeys(from, to) {
++    motorPreview.rename(from, to);
+     for (const [parent, child] of Object.entries(selectedTabs)) if (child === from) selectedTabs[parent] = to;
+     if (from in selectedTabs) { selectedTabs[to] = selectedTabs[from]; delete selectedTabs[from]; }
+     safeLocalSet(LS_TABS, JSON.stringify(selectedTabs));
+@@ -4975,6 +4999,7 @@ let renderedMode_ = null;
+ 
+ function updateValues() {
+     if (!state || !state.modules) return;
++    motorPreview.update(state);
+     // A mode change adds or removes rows, so patching values cannot express it: rebuild once.
+     const mode = uiMode();
+     if (renderedMode_ !== null && renderedMode_ !== mode) {
+diff --git a/src/ui/index.html b/src/ui/index.html
+index c0d4a80..8945bd3 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -38,6 +38,7 @@
+                          it never fights the canvas's camera-orbit pointer handler). -->
+                     <div class="preview-bar">
+                         <span class="preview-grip" title="Drag preview">⠿</span>
++                        <button type="button" id="preview-kind" class="preview-bar-btn" aria-label="Switch between lights and motors" aria-pressed="false" title="Switch between lights and motors" hidden>Lights</button>
+                         <!-- Shown only when the device auto-downscales the preview because the
+                              WebSocket link can't stream every light fast enough. -->
+                         <span id="preview-status" class="preview-status" hidden></span>
+@@ -56,6 +57,12 @@
+                          Same box as #preview, pointer-events:none so orbit still works. -->
+                     <canvas id="preview"></canvas>
+                     <canvas id="preview-labels"></canvas>
++                    <section id="motor-preview" aria-label="Motor preview" hidden>
++                        <label for="motor-preview-select" class="visually-hidden">Motor preview view</label>
++                        <select id="motor-preview-select"></select>
++                        <div id="motor-preview-content"></div>
++                        <p class="motor-preview-muted motor-preview-note">Reported step position, not encoder feedback.</p>
++                    </section>
+                 </div>
+                 <!-- The split between cards and preview: sideways beside the preview, up and down
+                      under it, hidden while it floats. preview3d.js::setupLayout drives it. -->
+diff --git a/src/ui/motor-preview.js b/src/ui/motor-preview.js
+new file mode 100644
+index 0000000..195bd16
+--- /dev/null
++++ b/src/ui/motor-preview.js
+@@ -0,0 +1,232 @@
++// Read-only physical-axis preview. Positions are pulse-derived layout coordinates,
++// never commanded targets or a browser-side prediction of the motor trajectory.
++const roots = ["MotorLayout", "MotorDrivers", "Kinematics"];
++const modeKey = "mm_preview_kind";
++const selectionKey = "mm_motor_preview_selection";
++const read = (key, fallback) => { try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; } };
++const save = (key, value) => { try { localStorage.setItem(key, value); } catch { /* view preference only */ } };
++const val = (mod, name) => mod?.controls?.find(c => c.name === name)?.value;
++const num = v => (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v)) ? Number(v) : null;
++const angle = v => ((v % 360) + 360) % 360;
++const fmt = v => v === null ? "—" : v.toFixed(3);
++const on = m => m.enabled !== false && !m.held;
++const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
++
++export function motorPreviewSubscription(root, withChildren, only, motors) {
++    // The device has eight subscription slots. In motor mode the light PreviewDriver
++    // is not needed: dropping it leaves room for all three motor roots even on Control.
++    return { subscribe: [...new Set([...(root ? [root] : []), ...withChildren, ...(motors ? roots : [])])],
++             only: motors ? only.filter(n => n !== "PreviewDriver") : only };
++}
++
++export function motorPreviewModel(state) {
++    const modules = new Map(), enabled = new Map();
++    const walk = (list, parentOn = true) => { for (const m of list || []) {
++        modules.set(m.name, m); enabled.set(m.name, parentOn && on(m)); walk(m.children, parentOn && on(m));
++    } };
++    walk(state?.modules);
++    const root = type => state?.modules?.find(m => m.type === type);
++    const available = roots.every(type => !!root(type));
++    const complete = available && roots.every(type => Array.isArray(root(type).controls));
++    const axis = (driverName, label) => {
++        const d = modules.get(driverName);
++        const l = modules.get(val(d, "layout"));
++        const physical = l?.type === "RotaryLayout" || l?.type === "LinearMotorLayout";
++        const rotary = l?.type === "RotaryLayout";
++        const ref = physical ? val(l, "positionStatus") || "Unknown" : "No layout";
++        const p = physical ? num(val(l, "position")) : null;
++        const usable = physical && ref === "Referenced" && p !== null && enabled.get(d?.name) && enabled.get(l?.name);
++        const continuous = rotary && (val(l, "continuousRotation") === true || val(l, "continuousRotation") === 1);
++        const soft = num(val(l, "softLimitMm"));
++        const travel = num(val(l, "travelDistanceMm"));
++        const min = rotary ? num(val(l, "minAngleDeg")) : soft === null ? null : -soft;
++        const max = rotary ? num(val(l, "maxAngleDeg")) : soft;
++        return { label: label || driverName || "Unassigned", driver: driverName || "Unassigned", layout: physical ? l.name : "—",
++                 rotary, physical, continuous, position: p, usable: !!usable, reference: ref,
++                 enabled: !!(enabled.get(d?.name) && enabled.get(l?.name)), state: val(d, "state") || "Unavailable",
++                 min, max, travel, switches: [["MIN", val(l, "minEndSwitch")], ["MAX", val(l, "maxEndSwitch")], ["INDEX", val(l, "indexSwitch")]].filter(s => s[1] && s[1] !== "Not configured") };
++    };
++    const axes = (root("MotorDrivers")?.children || []).filter(m => m.role === "motordriver").map(m => axis(m.name));
++    const views = [];
++    for (const layer of root("Kinematics")?.children || []) {
++        if (layer.role !== "kinematicslayer") continue;
++        const layout = modules.get(val(layer, "layoutName"));
++        const kind = layout?.type === "ClockLayout" ? "clock" : layout?.type === "MSLayout" ? "pair" : null;
++        if (!kind) continue;
++        const names = kind === "clock" ? ["Hour", "Minute", "Dial"] : ["Master", "Slave"];
++        const keys = ["masterDriverName", "slaveDriverName", "thirdDriverName"];
++        const controller = (layer.children || []).find(m => m.type === (kind === "clock" ? "Watchtower" : "MasterSlave") && enabled.get(m.name));
++        views.push({ id: layer.name, label: `${layer.name} · ${kind === "clock" ? "Watchtower" : "MasterSlave"}`,
++                     kind, axes: names.map((name, i) => axis(val(layer, keys[i]), name)), enabled: enabled.get(layer.name),
++                     status: val(controller, "status") || val(layer, "status") || "Unavailable", active: val(controller, "activeProgram") || "",
++                     clock: val(controller, "clock") || "", range: val(controller, "commonTravelMm") || "",
++                     error: val(controller, "syncErrorMm") || "", ratio: val(layout, "ratio"), offset: val(layout, "offsetMm") });
++    }
++    return { available, complete, axes, views };
++}
++
++function el(tag, cls, text) {
++    const e = document.createElement(tag); if (cls) e.className = cls;
++    if (text !== undefined) e.textContent = text; return e;
++}
++function svg(tag, attrs, parent, text) {
++    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
++    for (const [k,v] of Object.entries(attrs)) e.setAttribute(k, String(v));
++    if (text !== undefined) e.textContent = text;
++    if (parent) parent.append(e); return e;
++}
++const colors = ["var(--yellow)", "var(--teal)", "var(--blue)"];
++function graphic(w,h,label) { return svg("svg", {viewBox:`0 0 ${w} ${h}`, role:"img", "aria-label":label}); }
++function circle(g,x,y,r,attrs={}) { return svg("circle", {cx:x,cy:y,r,...attrs},g); }
++function line(g,x1,y1,x2,y2,attrs={}) { return svg("line", {x1,y1,x2,y2,...attrs},g); }
++function text(g,x,y,label,attrs={}) { return svg("text", {x,y,"text-anchor":"middle",fill:"currentColor","font-size":11,...attrs},g,label); }
++function clockFace(view) {
++    const g = graphic(280, 280, "Watchtower physical orientations"), cx=140, cy=140;
++    const [hour, minute, dial] = view.axes;
++    circle(g,cx,cy,122,{fill:"none",stroke:"var(--border)","stroke-width":2});
++    // This fixed mark belongs to the tower, not the rotating dial.
++    svg("path",{d:"M140 5 L134 14 H146 Z",fill:"var(--fg-muted)"},g);
++    if (dial.usable && dial.rotary) {
++        const face=svg("g",{transform:`rotate(${angle(dial.position)} ${cx} ${cy})`, "data-axis":"Dial"},g);
++        circle(face,cx,cy,111,{fill:"none",stroke:colors[2],"stroke-opacity":.7});
++        for (let i=0;i<60;i++) line(face,cx,cy-109,cx,cy-(i%5===0?99:105),{transform:`rotate(${i*6} ${cx} ${cy})`,stroke:"currentColor","stroke-opacity":i%5===0?.85:.3});
++        for (let i=1;i<=12;i++) {
++            const a=i*Math.PI/6;
++            text(face,cx+85*Math.sin(a),cy-85*Math.cos(a)+4,String(i),{"font-size":14});
++        }
++    } else text(g,cx,cy-85,"Dial not referenced",{fill:"var(--fg-muted)"});
++    for (const [i,a] of [hour,minute].entries()) if (a.usable && a.rotary) {
++        line(g,cx,cy+10,cx,cy-(i===0?57:96),{transform:`rotate(${angle(a.position)} ${cx} ${cy})`,stroke:colors[i],"stroke-width":i===0?8:4,"stroke-linecap":"round","data-axis":a.label});
++    }
++    circle(g,cx,cy,5,{fill:"currentColor"});
++    return g;
++}
++function rotaryFace(a,color) {
++    const g=graphic(260,145,`${a.label} rotary position`), cx=130,cy=69;
++    circle(g,cx,cy,54,{fill:"none",stroke:"var(--border)","stroke-width":2});
++    for(let i=0;i<12;i++) line(g,cx,cy-54,cx,cy-48,{transform:`rotate(${i*30} ${cx} ${cy})`,stroke:"var(--fg-muted)"});
++    text(g,cx,9,"0°",{"font-size":9});
++    if(a.usable) line(g,cx,cy,cx,cy-44,{transform:`rotate(${angle(a.position)} ${cx} ${cy})`,stroke:color,"stroke-width":4,"stroke-linecap":"round","data-axis":a.label});
++    circle(g,cx,cy,3,{fill:"currentColor"});
++    text(g,cx,141,a.usable?`${angle(a.position).toFixed(1)}°` : "No confirmed position",{fill:"var(--fg-muted)"});
++    return g;
++}
++function linearRail(a,color) {
++    const g=graphic(280,76,`${a.label} linear travel`);
++    if (!(a.travel>0 && a.min!==null && a.max!==null && a.min<a.max)) {
++        text(g,140,38,"Travel geometry unavailable",{fill:"var(--fg-muted)"}); return g;
++    }
++    const half=a.travel/2, x=p=>16+(clamp(p,-half,half)+half)/(2*half)*248;
++    svg("rect",{x:16,y:29,width:248,height:10,rx:4,fill:"var(--border)"},g);
++    svg("rect",{x:x(a.min),y:29,width:x(a.max)-x(a.min),height:10,rx:3,fill:color,"fill-opacity":.35},g);
++    for(const p of [-half,half]) line(g,x(p),20,x(p),48,{stroke:"var(--fg-muted)"});
++    for(const p of [a.min,a.max]) line(g,x(p),23,x(p),45,{stroke:color,"stroke-dasharray":"3 2"});
++    text(g,16,63,`${-half}`,{"text-anchor":"start"}); text(g,264,63,`${half}`,{"text-anchor":"end"});
++    text(g,140,63,"mm",{fill:"var(--fg-muted)"});
++    if(a.usable) {
++        svg("rect",{x:x(a.position)-5,y:19,width:10,height:30,rx:3,fill:color,"data-axis":a.label},g);
++        if(a.position < -half || a.position > half) text(g,140,12,"Outside physical travel",{fill:"var(--red)"});
++        else if(a.position < a.min || a.position > a.max) text(g,140,12,"Outside soft limits",{fill:"var(--yellow)"});
++    } else text(g,140,12,"No confirmed position",{fill:"var(--fg-muted)"});
++    return g;
++}
++function axisCard(a,i,draw=true) {
++    const color=colors[i%colors.length], card=el("section","motor-axis");
++    const heading=el("div","motor-axis-heading"); heading.append(el("strong","",a.label),el("span","motor-axis-ref",a.enabled?a.reference:"Disabled / unavailable"));
++    card.append(heading);
++    if(a.label!==a.driver) card.append(el("div","motor-preview-muted",a.driver));
++    if(!a.physical) { card.append(el("p","motor-preview-muted","Assign a physical motor layout.")); return card; }
++    const value=el("div","motor-axis-value",`${fmt(a.position)} ${a.rotary?"°":"mm"}`); value.style.color=color;
++    card.append(value,el("div","motor-preview-muted",`${a.layout} · ${a.state}${a.reference!=="Referenced"?" · not confirmed":""}`));
++    if(draw) card.append(a.rotary?rotaryFace(a,color):linearRail(a,color));
++    if(a.rotary) card.append(el("div","motor-preview-muted",a.continuous?"Continuous rotation":`Soft limits ${a.min ?? "—"} … ${a.max ?? "—"}°`));
++    else card.append(el("div","motor-preview-muted",`Soft limits ${a.min ?? "—"} … ${a.max ?? "—"} mm`));
++    if(a.switches.length) {
++        const switches=el("div","motor-switches");
++        for(const [name,state] of a.switches) { const e=el("span","motor-switch",`${name}: ${state}`); e.dataset.state=state; switches.append(e); }
++        card.append(switches);
++    }
++    return card;
++}
++function renderView(host, model, selected) {
++    const view=model.views.find(v=>v.id===selected);
++    if(!view) {
++        if(!model.axes.length) host.append(el("p","motor-preview-muted","No motor drivers configured."));
++        const grid=el("div","motor-axis-grid"); model.axes.forEach((a,i)=>grid.append(axisCard(a,i))); host.append(grid); return;
++    }
++    const header=el("div","motor-view-heading");
++    header.append(el("strong","",view.label),el("div","motor-preview-muted",`${view.enabled?view.status:"Layer disabled"}${view.active && view.active!=="--"?` · ${view.active}`:""}`));
++    if(view.kind==="clock" && view.clock) header.append(el("div","motor-clock-time",view.clock));
++    if(view.kind==="pair") {
++        header.append(el("div","motor-preview-muted",`Common master range: ${view.range || "—"} mm`),
++                      el("div","motor-preview-muted",`Ratio ${view.ratio ?? "—"} · offset ${view.offset ?? "—"} mm · sync error ${view.error || "—"} mm`));
++    }
++    host.append(header);
++    if(view.kind==="clock") host.append(clockFace(view));
++    const grid=el("div",view.kind==="clock"?"motor-axis-grid motor-clock-axes":"motor-axis-grid");
++    view.axes.forEach((a,i)=>grid.append(axisCard(a,i,view.kind!=="clock"))); host.append(grid);
++}
++
++let kind="lights", visible=false, connected=false, snapshot=false, current=null;
++let selected="", change=null, pending=false, signature="", optionsSignature="";
++function syncKind() {
++    const pane=document.querySelector(".preview-pane"), toggle=document.getElementById("preview-kind");
++    pane?.classList.toggle("motor-mode",kind==="motors");
++    if(toggle) { toggle.textContent=kind==="motors"?"Motors":"Lights"; toggle.setAttribute("aria-pressed",String(kind==="motors")); }
++    const host=document.getElementById("motor-preview"); if(host) host.hidden=kind!=="motors";
++}
++function schedule() {
++    if(pending || !visible || kind!=="motors") return;
++    pending=true; requestAnimationFrame(()=>{pending=false; paint();});
++}
++function paint() {
++    if(!visible || kind!=="motors") return;
++    const body=document.getElementById("motor-preview-content"), picker=document.getElementById("motor-preview-select");
++    if(!body || !picker) return;
++    const model=connected && snapshot ? motorPreviewModel(current) : null;
++    const message=!connected?"Disconnected — positions unavailable":!snapshot||!model?.complete?"Waiting for motor state…":"";
++    const options=model?.complete?[{id:"",label:"All motor axes"},...model.views]:[];
++    const nextOptions=JSON.stringify(options.map(v=>[v.id,v.label]));
++    if(nextOptions!==optionsSignature) {
++        picker.replaceChildren(...options.map(v=>{const o=el("option","",v.label);o.value=v.id;return o;}));
++        optionsSignature=nextOptions;
++    }
++    picker.disabled=!!message;
++    if(!message) {
++        // First visit defaults to the first kinematic view; an explicit All axes choice persists.
++        if(selected===null) selected=model.views[0]?.id || "";
++        if(!options.some(o=>o.id===selected)) selected="";
++        if(picker.value!==selected) picker.value=selected;
++    }
++    const displayed=model?.views.find(v=>v.id===selected) || model?.axes;
++    const next=JSON.stringify(message?[message]:[selected,displayed]);
++    if(next===signature) return;
++    signature=next; body.replaceChildren();
++    if(message) body.append(el("p","motor-preview-muted",message)); else renderView(body,model,selected);
++}
++function setKind(next) {
++    if(kind===next) return;
++    kind=next; snapshot=false; signature=""; save(modeKey,kind); syncKind(); change?.(); schedule();
++}
++export const motorPreview = {
++    init(onChange) {
++        change=onChange; kind=read(modeKey,"lights")==="motors"?"motors":"lights"; selected=read(selectionKey,null);
++        const toggle=document.getElementById("preview-kind"), picker=document.getElementById("motor-preview-select");
++        toggle?.addEventListener("click",()=>setKind(kind==="motors"?"lights":"motors"));
++        picker?.addEventListener("change",()=>{selected=picker.value;save(selectionKey,selected);schedule();});
++        syncKind();
++    },
++    isMotorMode() { return kind==="motors"; },
++    wantsState() { return visible && kind==="motors"; },
++    setPaneVisible(value) { if(visible!==value) { visible=value; snapshot=false; schedule(); } },
++    connection(value) { connected=value; snapshot=false; schedule(); },
++    fullState(state) {
++        current=state; snapshot=true;
++        const available=roots.every(type=>state?.modules?.some(m=>m.type===type));
++        const toggle=document.getElementById("preview-kind"); if(toggle) toggle.hidden=!available;
++        if(!available && kind==="motors") setKind("lights");
++        schedule();
++    },
++    update(state) { current=state; schedule(); },
++    rename(from,to) { if(selected===from) {selected=to;save(selectionKey,selected);schedule();} }
++};
+diff --git a/src/ui/preview3d.js b/src/ui/preview3d.js
+index 9467807..b291570 100644
+--- a/src/ui/preview3d.js
++++ b/src/ui/preview3d.js
+@@ -973,9 +973,11 @@ function resetCamera() {
+ 
+ function startRenderLoop() {
+     if (glLoopRunning) return;
++    const canvas = document.getElementById("preview");
+     glLoopRunning = true;
+     function loop() {
+-        if (!lastVerts) { glLoopRunning = false; return; }
++        // A dismissed pane or the motor view must not keep drawing cached light frames.
++        if (!lastVerts || !canvas?.clientWidth || !canvas.clientHeight) { glLoopRunning = false; return; }
+         drawVerts();
+         requestAnimationFrame(loop);
+     }
+diff --git a/src/ui/style.css b/src/ui/style.css
+index cccbc55..f8bda66 100644
+--- a/src/ui/style.css
++++ b/src/ui/style.css
+@@ -2511,3 +2511,36 @@ body.assign-mode .control-encoder input { cursor: pointer; }
+ 
+ /* The record button glows while it records, so the three seconds are visible. */
+ .preview-bar-btn.recording { color: var(--red); }
++
++/* Motor preview shares the existing pane and layout; no additional canvas or stream. */
++.preview-pane.motor-mode #preview,
++.preview-pane.motor-mode #preview-labels,
++.preview-pane.motor-mode #preview-status,
++.preview-pane.motor-mode #preview-dot,
++.preview-pane.motor-mode #preview-record,
++.preview-pane.motor-mode #preview-numbers { display: none; }
++#preview-kind { opacity: 1; color: var(--fg); font-weight: 600; }
++#preview-kind[aria-pressed="true"] { color: var(--accent); }
++#motor-preview[hidden] { display: none; }
++#motor-preview { padding: 8px; overflow: auto; max-height: calc(100dvh - 100px); min-width: 0; }
++#motor-preview-select { width: 100%; color: var(--fg); background: var(--bg-1); border: 1px solid var(--border); border-radius: 6px; padding: 6px; margin-bottom: 8px; }
++#motor-preview-content { min-width: 0; }
++#motor-preview svg { display: block; width: 100%; max-height: 340px; }
++.motor-view-heading { padding: 4px 2px 8px; overflow-wrap: anywhere; }
++.motor-clock-time { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 4px; }
++.motor-preview-muted { font-size: 11px; color: var(--fg-muted); overflow-wrap: anywhere; }
++.motor-preview-note { margin: 8px 0 2px; }
++.motor-axis-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)); gap: 6px; }
++.motor-axis { min-width: 0; border: 1px solid var(--border); border-radius: 7px; padding: 8px; background: var(--card-bg-0); }
++.motor-axis-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px; overflow-wrap: anywhere; }
++.motor-axis-ref { font-size: 10px; color: var(--fg-muted); }
++.motor-axis-value { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; margin: 3px 0; }
++.motor-switches { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
++.motor-switch { border: 1px solid var(--border); border-radius: 4px; padding: 2px 4px; font-size: 10px; color: var(--fg-muted); }
++.motor-switch[data-state="Active"] { color: var(--yellow); border-color: var(--yellow); }
++.motor-switch[data-state="Unavailable"] { color: var(--red); }
++.mode-under #motor-preview { flex: 1 1 0; min-height: 0; max-height: none; }
++.mode-pip #motor-preview { max-height: min(60dvh, 360px); padding: 5px; }
++.mode-pip .motor-axis-grid { grid-template-columns: 1fr; }
++.mode-pip .motor-axis { padding: 5px; }
++.mode-pip .motor-axis-value { font-size: 14px; }
